@@ -517,3 +517,113 @@ def test_log_rho_linear_model_grad_parity_and_root():
     assert suite_on.curvature_model is not None
     assert abs(float(suite_on.log_telemetry_prior_np(x_probe.reshape(1, -1), 6)[0]) - val_np) < 1e-10
 
+
+def test_fit_hdiff_prior_and_gating():
+    from lightbench.hpo import GroupDiagnostics, TrialTelemetry, fit_hdiff_prior
+
+    rng = np.random.default_rng(123)
+    X = rng.random((8, 3))
+    y = np.array([0.0, 0.2, 0.5, 0.8, 1.1, 1.5, 1.9, 2.3], dtype=np.float64)
+    # Strong negative correlation: lower h_diff => higher y (so flipped sign means higher h_diff => higher target).
+    tels_strong = [
+        TrialTelemetry(
+            steps_completed=50,
+            max_steps=50,
+            groups={"g0": GroupDiagnostics(name="g0", hypergrad_alignment_early=0.1, hypergrad_alignment_late=0.1 - 0.1 * i, n_pairs=10)},
+        )
+        for i in range(8)
+    ]
+    res = fit_hdiff_prior(X, y, tels_strong, weight=1.2, n0=6.0, seed=0)
+    assert res is not None
+    gp_aux, decay = res
+    assert abs(decay - 1.2 / 14.0) < 1e-12
+    # Fitted predictions must align with y (lower y_idx -> lower predicted aux target).
+    mu, _ = gp_aux.predict_np(X)
+    assert float(mu[0]) < float(mu[-1])
+
+    # Uncorrelated / flat h_diff must gate cleanly to None.
+    tels_flat = [
+        TrialTelemetry(
+            steps_completed=50,
+            max_steps=50,
+            groups={"g0": GroupDiagnostics(name="g0", hypergrad_alignment_early=0.1, hypergrad_alignment_late=0.1, n_pairs=10)},
+        )
+        for _ in range(8)
+    ]
+    assert fit_hdiff_prior(X, y, tels_flat) is None
+    assert fit_hdiff_prior(X[:4], y[:4], tels_strong[:4]) is None
+
+
+def test_freeze_thaw_dense_curve_and_early_ranking():
+    from lightbench.hpo import FrozenConfig, GroupDiagnostics, TrialTelemetry
+
+    sp = SearchSpace(
+        [
+            ParamSpec("embed_lr", 1e-4, 1.0, log=True, role="lr", group="embed"),
+            ParamSpec("mlp_lr", 1e-4, 1.0, log=True, role="lr", group="mlp"),
+        ]
+    )
+
+    def _chunk(params, state, s0, s1):
+        step = 0 if state is None else state
+        # Synthetic train curve shifted by +0.5 relative to val loss so offset alignment is exercised.
+        curve = [(t, 3.5 - 0.02 * t) for t in range(s0, s1)]
+        val = 3.0 - 0.02 * (s1 - 1)
+        tel = TrialTelemetry(
+            steps_completed=s1,
+            max_steps=30,
+            loss_curve=curve,
+            loss_final=curve[-1][1],
+            projected_loss=curve[-1][1] - 0.3,
+            projected_uncertainty=0.05,
+            groups={
+                "embed": GroupDiagnostics(
+                    name="embed",
+                    hypergrad_alignment_early=0.2,
+                    hypergrad_alignment_late=-0.2,
+                    update_to_weight_median=1e-2,
+                    overshoot_ratio_median=0.8,
+                    n_pairs=6,
+                ),
+                "mlp": GroupDiagnostics(
+                    name="mlp",
+                    hypergrad_alignment_early=0.1,
+                    hypergrad_alignment_late=-0.1,
+                    update_to_weight_median=1e-2,
+                    overshoot_ratio_median=0.9,
+                    n_pairs=6,
+                ),
+            },
+        )
+        return val, step + (s1 - s0), tel, False
+
+    runner = FreezeThawRunner(sp, _chunk, total_steps=30, rungs=(10, 20, 30), max_step_budget=90, n_init_configs=2, seed=0)
+    res = runner.run()
+    assert res["n_full_completed"] >= 1
+    assert runner._dense_curves
+    for cid, anchors in runner._dense_curves.items():
+        cfg = runner.configs[cid]
+        assert all(1 <= t < cfg.current_step for t, _ in anchors)
+        assert all(math.isfinite(v) and v > 0.0 for _, v in anchors)
+
+    good = FrozenConfig(config_id=0, unit=np.array([0.5, 0.5]), params={}, telemetry=runner.configs[0].telemetry)
+    bad_tel = TrialTelemetry(
+        steps_completed=10,
+        max_steps=30,
+        loss_final=3.0,
+        projected_loss=3.2,
+        projected_uncertainty=0.05,
+        groups={
+            "embed": GroupDiagnostics(
+                name="embed",
+                hypergrad_alignment_early=-0.2,
+                hypergrad_alignment_late=0.3,
+                update_to_weight_median=1e-5,
+                n_pairs=6,
+            )
+        },
+    )
+    bad = FrozenConfig(config_id=1, unit=np.array([0.5, 0.5]), params={}, telemetry=bad_tel)
+    assert runner._early_ranking_bonus(good) > runner._early_ranking_bonus(bad)
+
+

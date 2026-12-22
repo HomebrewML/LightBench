@@ -12,6 +12,7 @@ from .surrogate import (
     TargetWarper,
     TelemetryCalibrator,
     TelemetrySurrogateSuite,
+    fit_hdiff_prior,
 )
 from .telemetry import GroupDiagnostics, TelemetryTracker, TrialTelemetry, extrapolate_learning_curve
 
@@ -34,6 +35,7 @@ __all__ = [
     "TrialTelemetry",
     "TrustRegionState",
     "extrapolate_learning_curve",
+    "fit_hdiff_prior",
     "generate_raasp_candidates",
     "infer_role_and_group",
     "log_ei_max",

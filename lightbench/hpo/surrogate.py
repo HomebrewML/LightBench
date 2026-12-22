@@ -11,7 +11,7 @@ import torch
 from scipy.linalg import cho_factor, cho_solve
 from scipy.optimize import minimize
 from scipy.special import log_ndtr, ndtri
-from scipy.stats import rankdata
+from scipy.stats import rankdata, spearmanr
 from sklearn.preprocessing import power_transform
 
 from .space import SearchSpace
@@ -1073,6 +1073,65 @@ class LogRhoLinearModel:
                 cand[dim_idx] = u_opt
                 moved = True
         return cand if moved else None
+
+
+def fit_hdiff_prior(
+    X_feas: np.ndarray,
+    y_warped: np.ndarray,
+    telemetries_feas: Sequence[TrialTelemetry | None],
+    *,
+    weight: float = 1.2,
+    n0: float = 6.0,
+    min_corr: float = 0.54,
+    use_hvarfner_prior: bool = True,
+    seed: int = 0,
+) -> tuple[ExactGPModel, float] | None:
+    """Fit a decaying, online-correlation-gated GP over h_diff = h_late - h_early.
+
+    Returns (gp_aux, decay) where lower predicted gp_aux means better expected outcome
+    (acquisition adds -decay * mu_aux), or None if insufficient signal/correlation exists.
+    """
+    n = len(X_feas)
+    if n < 5 or weight <= 0.0:
+        return None
+    raw = np.array(
+        [
+            float(np.mean([g.hypergrad_alignment_late - g.hypergrad_alignment_early for g in t.groups.values()]))
+            if (t is not None and t.groups)
+            else float("nan")
+            for t in telemetries_feas
+        ],
+        dtype=np.float64,
+    )
+    finite = np.isfinite(raw)
+    if int(np.sum(finite)) < 3:
+        return None
+    med = float(np.median(raw[finite]))
+    vals = np.where(finite, raw, med)
+    sd = float(np.std(vals))
+    if sd < 1e-8 or not math.isfinite(sd):
+        return None
+    z = np.clip((vals - float(np.mean(vals))) / sd, -4.0, 4.0)
+    r = float(spearmanr(z, y_warped).statistic)
+    if not math.isfinite(r) or abs(r) <= min_corr:
+        return None
+    # Align sign so lower target = better expected objective (matches ExactGP minimization convention).
+    signed_z = z if r > 0.0 else -z
+    sd2 = float(np.std(signed_z))
+    if sd2 < 1e-8:
+        return None
+    zs = np.clip((signed_z - float(np.mean(signed_z))) / sd2, -4.0, 4.0)
+    gp_aux = ExactGPModel(
+        kernel="matern32",
+        use_hvarfner_prior=use_hvarfner_prior,
+        fix_outputscale=True,
+        n_restarts=2,
+        max_iter=40,
+        seed=seed + 777,
+    )
+    gp_aux.fit(X_feas, zs, standardize_y=False)
+    decay = float(weight) / (float(n) + float(n0))
+    return gp_aux, decay
 
 
 class TelemetrySurrogateSuite:

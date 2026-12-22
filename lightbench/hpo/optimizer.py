@@ -18,7 +18,7 @@ from .acquisition import (
     optimize_acquisition,
 )
 from .space import SearchSpace
-from .surrogate import ExactGPModel, TargetWarper, TelemetrySurrogateSuite
+from .surrogate import ExactGPModel, TargetWarper, TelemetrySurrogateSuite, fit_hdiff_prior
 from .telemetry import TrialTelemetry
 
 
@@ -68,6 +68,10 @@ class PrismBOConfig:
     curvature_prior_tau: float = 0.85
     curvature_prior_slope_sd: float = 0.35
     curvature_prior_min_obs: int = 2
+    use_hdiff_prior: bool = True
+    hdiff_prior_weight: float = 1.2
+    hdiff_prior_n0: float = 6.0
+    hdiff_multigroup_only: bool = True
     stability_weight: float = 1.0
     group_stability_scale: str = "sqrt"
     n_diag_proposals: int = 8
@@ -409,6 +413,24 @@ class PrismBO:
         use_tel_now = use_any_tel and n_total >= 2
         use_prior_now = use_tel_now and (cfg.use_telemetry_prior or cfg.use_curvature_prior)
 
+        hdiff_prior: tuple[ExactGPModel, float] | None = None
+        if (
+            cfg.use_hdiff_prior
+            and (not cfg.hdiff_multigroup_only or len(self.space.lr_group_indices()) >= 2)
+            and n_feas >= 5
+            and len(tels_all) >= len(losses_all)
+        ):
+            tels_feas = [tels_all[int(i)] for i in np.where(finite_mask)[0]]
+            hdiff_prior = fit_hdiff_prior(
+                X_feas,
+                y_warped,
+                tels_feas,
+                weight=cfg.hdiff_prior_weight,
+                n0=cfg.hdiff_prior_n0,
+                use_hvarfner_prior=cfg.use_hvarfner_prior,
+                seed=call_seed,
+            )
+
         def _acq_batch_np(X_np: np.ndarray) -> np.ndarray:
             mu, sd = obj_gp.predict_np(X_np)
             base = lcb_score_for_max_np(mu, sd, kappa_eff) if use_lcb else log_ei_min_np(mu, sd, best_f)
@@ -416,6 +438,10 @@ class PrismBO:
                 base = base + tel_suite.log_prob_stable_np(X_np)
                 if use_prior_now:
                     base = base + tel_suite.log_telemetry_prior_np(X_np, n_total)
+            if hdiff_prior is not None:
+                gp_h, dec_h = hdiff_prior
+                mu_h, _ = gp_h.predict_np(X_np)
+                base = base - dec_h * mu_h
             return base
 
         def _acq_vg_np(x_np: np.ndarray) -> tuple[float, np.ndarray]:
@@ -433,6 +459,11 @@ class PrismBO:
                     pv, pg = tel_suite.log_telemetry_prior_and_grad_np(x_np, n_total)
                     val += pv
                     grad = grad + pg
+            if hdiff_prior is not None:
+                gp_h, dec_h = hdiff_prior
+                mu_h, _, dmu_h, _ = gp_h.predict_and_grad_np(x_np)
+                val -= dec_h * mu_h
+                grad = grad - dec_h * dmu_h
             return val, grad
 
         active_tr = self.tr_state if (self.tr_state is not None and n_feas >= 3) else None

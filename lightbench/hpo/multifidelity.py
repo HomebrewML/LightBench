@@ -56,6 +56,9 @@ class FreezeThawRunner:
         n_init_configs: int = 4,
         config: PrismBOConfig | None = None,
         seed: int = 0,
+        use_dense_curve: bool = True,
+        use_projected_ranking: bool = True,
+        use_early_diag_ranking: bool = True,
     ) -> None:
         self.space = space
         self.train_chunk_fn = train_chunk_fn
@@ -77,10 +80,14 @@ class FreezeThawRunner:
         self.n_init_configs = max(2, int(n_init_configs))
         self.config = config if config is not None else PrismBOConfig()
         self.seed = int(seed)
+        self.use_dense_curve = bool(use_dense_curve)
+        self.use_projected_ranking = bool(use_projected_ranking)
+        self.use_early_diag_ranking = bool(use_early_diag_ranking)
         self._sobol = SobolEngine(space.dim, scramble=True, seed=self.seed + 37)
         self._rng = np.random.default_rng(self.seed)
 
         self.configs: list[FrozenConfig] = []
+        self._dense_curves: dict[int, list[tuple[int, float]]] = {}
         self.steps_used: int = 0
         self.best_full_loss: float = float("inf")
         self.best_full_params: dict[str, float | int] | None = None
@@ -110,6 +117,12 @@ class FreezeThawRunner:
             latest_l.append(float("inf") if c.diverged else float(c.last_loss))
             latest_t.append(c.telemetry)
             if not c.diverged:
+                if self.use_dense_curve and c.config_id in self._dense_curves:
+                    for step_k, loss_k in self._dense_curves[c.config_id]:
+                        if math.isfinite(loss_k):
+                            xs.append(c.unit)
+                            ts.append(float(step_k))
+                            ys.append(float(loss_k))
                 for step_k, loss_k in c.history:
                     if math.isfinite(loss_k):
                         xs.append(c.unit)
@@ -129,7 +142,6 @@ class FreezeThawRunner:
             full_obs = [c.best_loss for c in self.configs if c.completed and not c.diverged and math.isfinite(c.best_loss)]
             if full_obs:
                 best_full = min(full_obs)
-                # Locate closest value in mf_gp.warper space.
                 y_arr = np.asarray(ys, dtype=np.float64)
                 y_w = mf_gp.warper.fit_transform(y_arr)
                 full_mask = np.asarray(ts) >= self.total_steps
@@ -146,8 +158,14 @@ class FreezeThawRunner:
                 use_stability_gp=self.config.use_stability_gp,
                 use_group_stability=self.config.use_group_stability,
                 use_telemetry_prior=self.config.use_telemetry_prior,
+                use_curvature_prior=self.config.use_curvature_prior,
                 telemetry_prior_weight=self.config.telemetry_prior_weight,
                 telemetry_prior_n0=self.config.telemetry_prior_n0,
+                curvature_prior_weight=self.config.curvature_prior_weight,
+                curvature_prior_n0=self.config.curvature_prior_n0,
+                curvature_prior_tau=self.config.curvature_prior_tau,
+                curvature_prior_slope_sd=self.config.curvature_prior_slope_sd,
+                curvature_prior_min_obs=self.config.curvature_prior_min_obs,
                 stability_weight=self.config.stability_weight,
                 group_stability_scale=self.config.group_stability_scale,
                 use_hvarfner_prior=self.config.use_hvarfner_prior,
@@ -156,6 +174,31 @@ class FreezeThawRunner:
             tel_suite.fit(np.asarray(latest_x), np.asarray(latest_l), latest_t)
 
         return mf_gp, tel_suite, best_f
+
+    def _early_ranking_bonus(self, c: FrozenConfig) -> float:
+        """Uncertainty-damped power-law projection + early h_diff/u2w ranking bonus."""
+        if c.telemetry is None:
+            return 0.0
+        bonus = 0.0
+        if (
+            self.use_projected_ranking
+            and math.isfinite(c.telemetry.projected_loss)
+            and math.isfinite(c.telemetry.loss_final)
+        ):
+            drop = c.telemetry.loss_final - c.telemetry.projected_loss
+            scale = max(abs(c.telemetry.loss_final) * 0.1, 0.05)
+            unc = c.telemetry.projected_uncertainty if math.isfinite(c.telemetry.projected_uncertainty) else 10.0
+            conf = 1.0 / (1.0 + unc / max(abs(c.telemetry.projected_loss), 0.1))
+            bonus += float(np.clip(drop / scale, -1.5, 2.0)) * conf * 0.75
+        if self.use_early_diag_ranking and c.telemetry.groups:
+            h_diff = float(
+                np.mean([g.hypergrad_alignment_late - g.hypergrad_alignment_early for g in c.telemetry.groups.values()])
+            )
+            u2w_med = float(np.median([g.update_to_weight_median for g in c.telemetry.groups.values()]))
+            bonus += float(np.clip(-h_diff * 0.8, -0.5, 0.5))
+            if u2w_med > 1e-6:
+                bonus += float(np.clip((math.log10(u2w_med) + 2.5) * 0.25, -0.4, 0.4))
+        return bonus
 
     def _propose_new_unit(
         self,
@@ -192,12 +235,14 @@ class FreezeThawRunner:
                 center, best_tel, n_cands=self.config.n_diag_proposals, rng=self._rng
             )
 
+        use_prior_now = self.config.use_telemetry_prior or self.config.use_curvature_prior
+
         def _acq_batch_np(X_np: np.ndarray) -> np.ndarray:
             mu, sd = mf_gp.predict_np(X_np, steps=float(self.total_steps))
             base = log_ei_min_np(mu, sd, best_f)
             if tel_suite is not None:
                 base = base + tel_suite.log_prob_stable_np(X_np)
-                if self.config.use_telemetry_prior:
+                if use_prior_now:
                     base = base + tel_suite.log_telemetry_prior_np(X_np, n_cfg)
             return base
 
@@ -208,7 +253,7 @@ class FreezeThawRunner:
                 sv, sg = tel_suite.log_prob_stable_and_grad_np(x_np)
                 val += sv
                 grad = grad + sg
-                if self.config.use_telemetry_prior:
+                if use_prior_now:
                     pv, pg = tel_suite.log_telemetry_prior_and_grad_np(x_np, n_cfg)
                     val += pv
                     grad = grad + pg
@@ -252,6 +297,23 @@ class FreezeThawRunner:
             cfg.best_loss = min(cfg.best_loss, float(loss))
             cfg.history.append((target_step, float(loss)))
             self.best_any_loss = min(self.best_any_loss, float(loss))
+            # Record validation-aligned smoothed interior per-step curve anchors for MultiFidelityGP.
+            if self.use_dense_curve and telemetry is not None and telemetry.loss_curve:
+                pts = [(int(s), float(v)) for s, v in telemetry.loss_curve if math.isfinite(v) and v > 0.0]
+                if len(pts) >= 6:
+                    cur_lc_end = float(np.mean([v for _, v in pts[-3:]]))
+                    offset = cfg.last_loss - cur_lc_end if math.isfinite(cur_lc_end) else 0.0
+                    anchors = self._dense_curves.setdefault(cfg.config_id, [])
+                    existing_t = {t for t, _ in anchors}
+                    for frac in (0.33, 0.67):
+                        idx = int(round(frac * (len(pts) - 1)))
+                        lo, hi = max(0, idx - 1), min(len(pts), idx + 2)
+                        t_mid = int(round(np.mean([p[0] for p in pts[lo:hi]]))) + 1
+                        if 1 <= t_mid < target_step and t_mid not in existing_t:
+                            v_sm = float(np.mean([p[1] for p in pts[lo:hi]])) + offset
+                            if math.isfinite(v_sm) and v_sm > 0.0:
+                                anchors.append((t_mid, v_sm))
+                                existing_t.add(t_mid)
         else:
             cfg.last_loss = float("inf")
         if target_step >= self.total_steps and not cfg.diverged:
@@ -310,9 +372,8 @@ class FreezeThawRunner:
                     if tel_suite is not None:
                         sc += 0.5 * float(tel_suite.log_prob_stable_np(c.unit.reshape(1, -1))[0])
                     # Encourage promoting top partial configs when no full-budget trial exists yet.
-                    bonus = 0.0
-                    if n_full == 0 and c.last_loss <= self.best_any_loss * 1.15:
-                        bonus = 2.5
+                    bonus = 2.5 if (n_full == 0 and c.last_loss <= self.best_any_loss * 1.15) else 0.0
+                    bonus += self._early_ranking_bonus(c)
                     # Small discount for power-law stalled curves.
                     if c.telemetry is not None and c.telemetry.stalled:
                         bonus -= 1.0
@@ -345,14 +406,14 @@ class FreezeThawRunner:
                 waiting_rk = [c for c in self.configs if c.current_step == rk and not c.diverged and c.state is not None]
                 target_promos = max(1, len(reached_rk) // 2)
                 if waiting_rk and len(promoted_rk) < target_promos:
-                    # Pick best waiting config by MF-GP predicted full-fidelity loss (blended with current rank).
+                    # Pick best waiting config by MF-GP predicted full-fidelity loss (blended with early telemetry).
                     if mf_gp is not None:
                         def _score_wait(c: FrozenConfig) -> float:
                             mu, _ = mf_gp.predict_np(c.unit.reshape(1, -1), steps=float(self.total_steps))
                             st = 0.0
                             if tel_suite is not None:
                                 st = -0.25 * float(tel_suite.log_prob_stable_np(c.unit.reshape(1, -1))[0])
-                            return float(mu[0]) + st
+                            return float(mu[0]) + st - 0.35 * self._early_ranking_bonus(c)
                         forced_thaw_cfg = min(waiting_rk, key=_score_wait)
                     else:
                         forced_thaw_cfg = min(waiting_rk, key=lambda c: c.last_loss)
