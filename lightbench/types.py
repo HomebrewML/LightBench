@@ -1,4 +1,4 @@
-"""Core data structures and dtype helpers for LightBench 2.0."""
+"""Core data structures, Candidate model, and dtype/filter helpers for LightBench 2.0."""
 
 from __future__ import annotations
 
@@ -49,9 +49,17 @@ def resolve_dtype(value: str | torch.dtype | None) -> torch.dtype | None:
 
 def dtype_name(dt: torch.dtype) -> str:
     """Return the canonical string name for a ``torch.dtype``."""
-    if dt in _DTYPE_NAMES:
-        return _DTYPE_NAMES[dt]
-    return str(dt).removeprefix("torch.")
+    return _DTYPE_NAMES.get(dt, str(dt).removeprefix("torch."))
+
+
+def normalize_precision_alias(value: str | torch.dtype) -> str:
+    """Normalize dtype aliases (e.g. ``bf16`` -> ``bfloat16``) while preserving custom precision names."""
+    if isinstance(value, torch.dtype):
+        return dtype_name(value)
+    key = value.strip().lower()
+    if key in _DTYPE_ALIASES:
+        return dtype_name(_DTYPE_ALIASES[key])
+    return key
 
 
 def _encode_float(value: float) -> float | str:
@@ -63,8 +71,6 @@ def _encode_float(value: float) -> float | str:
 
 
 def _decode_float(value: Any) -> float:
-    if isinstance(value, str):
-        return float(value)
     return float(value)
 
 
@@ -106,6 +112,7 @@ class TaskMeta:
     cost_hint: float = 1.0
     supported_dtypes: frozenset[torch.dtype] = ALL_DTYPES
     stagnation_pruning: bool = True
+    stochastic: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -117,18 +124,47 @@ class TaskMeta:
             "cost_hint": self.cost_hint,
             "supported_dtypes": sorted(dtype_name(d) for d in self.supported_dtypes),
             "stagnation_pruning": self.stagnation_pruning,
+            "stochastic": self.stochastic,
         }
 
 
 @dataclass(frozen=True, slots=True)
-class ProbeRecord:
-    """Outcome of testing one optimizer at one continuous difficulty ``d in [0, 1]``."""
+class Candidate:
+    """Unified benchmarked configuration combining optimizer, HPO, precision, and metadata axes."""
 
-    optimizer: str
+    name: str
+    optimizer: Any
+    hpo: Any
+    precision: Any
+    schedule: Any = None
+    axes: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.schedule is None:
+            from lightbench.schedule import resolve_schedule
+
+            object.__setattr__(self, "schedule", resolve_schedule("constant"))
+        populated = dict(self.axes)
+        populated.setdefault("optimizer", getattr(self.optimizer, "name", str(self.optimizer)))
+        populated.setdefault("hpo", getattr(self.hpo, "name", str(self.hpo)))
+        populated.setdefault("precision", getattr(self.precision, "name", str(self.precision)))
+        populated.setdefault("storage", getattr(self.optimizer, "storage", "float32") or "float32")
+        populated.setdefault("schedule", getattr(self.schedule, "name", str(self.schedule)))
+        object.__setattr__(self, "axes", populated)
+
+
+CellKey = tuple[str, str, int]  # (candidate_name, task_name, seed)
+
+
+@dataclass(frozen=True, slots=True)
+class ProbeRecord:
+    """Outcome of testing one candidate at one continuous difficulty ``d in [0, 1]``."""
+
+    candidate: str
+    axes: dict[str, str]
     task: str
     family: str
     tags: tuple[str, ...]
-    dtype: str
     seed: int
     difficulty: float
     difficulty_desc: str
@@ -139,17 +175,43 @@ class ProbeRecord:
     target_metric: float
     steps_used: int
     steps_budget: int
+    step_evals: int
+    configs_tried: int
     wall_seconds: float
     hparams: dict[str, float]
     weight_decay: float = 0.0
 
+    @property
+    def optimizer(self) -> str:
+        return self.axes.get("optimizer", self.candidate)
+
+    @property
+    def hpo(self) -> str:
+        return self.axes.get("hpo", "unknown")
+
+    @property
+    def precision(self) -> str:
+        return self.axes.get("precision", "float32")
+
+    @property
+    def dtype(self) -> str:
+        return self.axes.get("precision", "float32")
+
+    @property
+    def storage(self) -> str:
+        return self.axes.get("storage", "float32")
+
+    @property
+    def schedule(self) -> str:
+        return self.axes.get("schedule", "constant")
+
     def to_dict(self) -> dict[str, Any]:
         return {
-            "optimizer": self.optimizer,
+            "candidate": self.candidate,
+            "axes": dict(self.axes),
             "task": self.task,
             "family": self.family,
             "tags": list(self.tags),
-            "dtype": self.dtype,
             "seed": self.seed,
             "difficulty": _encode_float(self.difficulty),
             "difficulty_desc": self.difficulty_desc,
@@ -160,6 +222,8 @@ class ProbeRecord:
             "target_metric": _encode_float(self.target_metric),
             "steps_used": int(self.steps_used),
             "steps_budget": int(self.steps_budget),
+            "step_evals": int(self.step_evals),
+            "configs_tried": int(self.configs_tried),
             "wall_seconds": _encode_float(self.wall_seconds),
             "hparams": {k: _encode_float(v) for k, v in self.hparams.items()},
             "weight_decay": _encode_float(self.weight_decay),
@@ -167,12 +231,27 @@ class ProbeRecord:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ProbeRecord:
+        raw_axes = {str(k): str(v) for k, v in data.get("axes", {}).items()}
+        candidate = str(data.get("candidate") or raw_axes.get("optimizer", data.get("optimizer", "")))
+        if not raw_axes:
+            prec = normalize_precision_alias(str(data.get("precision", data.get("dtype", "float32"))))
+            raw_axes = {
+                "optimizer": str(data.get("optimizer", candidate)),
+                "hpo": str(data.get("hpo", "unknown")),
+                "precision": prec,
+                "storage": str(data.get("storage", "float32")),
+                "schedule": str(data.get("schedule", "constant")),
+            }
+        elif "precision" in raw_axes:
+            raw_axes["precision"] = normalize_precision_alias(raw_axes["precision"])
+
+        steps_used = int(data.get("steps_used", 0))
         return cls(
-            optimizer=str(data["optimizer"]),
+            candidate=candidate,
+            axes=raw_axes,
             task=str(data["task"]),
             family=str(data["family"]),
             tags=tuple(str(t) for t in data.get("tags", ())),
-            dtype=dtype_name(resolve_dtype(data["dtype"]) or torch.float32),
             seed=int(data["seed"]),
             difficulty=_decode_float(data["difficulty"]),
             difficulty_desc=str(data.get("difficulty_desc", "")),
@@ -181,40 +260,65 @@ class ProbeRecord:
             best_metric=_decode_float(data.get("best_metric", math.inf)),
             init_metric=_decode_float(data.get("init_metric", 1.0)),
             target_metric=_decode_float(data.get("target_metric", 0.0)),
-            steps_used=int(data.get("steps_used", 0)),
+            steps_used=steps_used,
             steps_budget=int(data.get("steps_budget", 0)),
+            step_evals=int(data.get("step_evals", steps_used)),
+            configs_tried=int(data.get("configs_tried", 1)),
             wall_seconds=_decode_float(data.get("wall_seconds", 0.0)),
             hparams={k: _decode_float(v) for k, v in data.get("hparams", {}).items()},
             weight_decay=_decode_float(data.get("weight_decay", 0.0)),
         )
 
 
-CellKey = tuple[str, str, str, int]  # (optimizer, task, dtype, seed)
-
-
 @dataclass(frozen=True, slots=True)
 class CellSummary:
-    """Bracketed difficulty summary (0..100 scale) for one ``(optimizer, task, dtype)``."""
+    """Bracketed difficulty summary (0..100 scale) for one ``(candidate, task)``."""
 
-    optimizer: str
+    candidate: str
+    axes: dict[str, str]
     task: str
     family: str
     tags: tuple[str, ...]
-    dtype: str
     lo: float
     hi: float
     score: float
     probes: int
+    step_evals: int
     wall_seconds: float
     best_hparams: dict[str, float]
     difficulty_desc: str
+
+    @property
+    def optimizer(self) -> str:
+        return self.axes.get("optimizer", self.candidate)
+
+    @property
+    def hpo(self) -> str:
+        return self.axes.get("hpo", "unknown")
+
+    @property
+    def precision(self) -> str:
+        return self.axes.get("precision", "float32")
+
+    @property
+    def dtype(self) -> str:
+        return self.axes.get("precision", "float32")
+
+    @property
+    def storage(self) -> str:
+        return self.axes.get("storage", "float32")
+
+    @property
+    def schedule(self) -> str:
+        return self.axes.get("schedule", "constant")
 
 
 @dataclass(frozen=True, slots=True)
 class Rating:
     """Aggregated rating with both evaluation-bracket and cross-task bootstrap uncertainty."""
 
-    optimizer: str
+    candidate: str
+    axes: dict[str, str]
     group: str
     score: float
     eval_lo: float
@@ -225,13 +329,18 @@ class Rating:
     n_tasks: int
     n_probed_tasks: int
     n_probes: int
+    step_evals: int
     wall_seconds: float
     status: str = "active"
+
+    @property
+    def optimizer(self) -> str:
+        return self.axes.get("optimizer", self.candidate)
 
 
 @dataclass(frozen=True, slots=True)
 class PairwiseComparison:
-    """Paired comparison between two optimizers over their common ``(task, dtype)`` cells."""
+    """Paired comparison between two candidates over their common tasks."""
 
     a: str
     b: str
@@ -252,15 +361,30 @@ def make_meta_filter(
     tags: Iterable[str] | None = None,
     exclude_tags: Iterable[str] | None = None,
     dtypes: Iterable[str | torch.dtype] | None = None,
-) -> Callable[[str, str, Iterable[str], frozenset[torch.dtype] | None], bool]:
+) -> Callable[[str, str, Iterable[str], frozenset[torch.dtype] | str | None], bool]:
     """Return a reusable predicate matching task name, family, tags, and dtype support."""
     want_tasks = set(tasks) if tasks is not None else None
     want_fams = set(families) if families is not None else None
     drop_fams = set(exclude_families) if exclude_families is not None else set()
     want_tags = set(tags) if tags is not None else set()
     drop_tags = set(exclude_tags) if exclude_tags is not None else set()
-    want_dtypes = frozenset(resolve_dtype(d) for d in dtypes if d is not None) if dtypes is not None else None
-    want_dtype_names = frozenset(dtype_name(d) for d in want_dtypes) if want_dtypes is not None else None
+
+    want_dtype_objs: frozenset[torch.dtype] | None = None
+    want_dtype_names: frozenset[str] | None = None
+    if dtypes is not None:
+        raw_list = [d for d in dtypes if d is not None]
+        norm_names: set[str] = set()
+        resolved_objs: set[torch.dtype] = set()
+        for item in raw_list:
+            norm_names.add(normalize_precision_alias(item))
+            try:
+                dt = resolve_dtype(item)
+                if dt is not None:
+                    resolved_objs.add(dt)
+            except (ValueError, TypeError):
+                pass
+        want_dtype_names = frozenset(norm_names)
+        want_dtype_objs = frozenset(resolved_objs) if len(resolved_objs) == len(raw_list) else None
 
     def _match(
         name: str,
@@ -280,11 +404,11 @@ def make_meta_filter(
                 return False
             if drop_tags and not drop_tags.isdisjoint(tset):
                 return False
-        if want_dtypes is not None and supported_dtypes is not None:
+        if want_dtype_names is not None and supported_dtypes is not None:
             if isinstance(supported_dtypes, str):
-                if supported_dtypes not in want_dtype_names:  # type: ignore[operator]
+                if normalize_precision_alias(supported_dtypes) not in want_dtype_names:
                     return False
-            elif not want_dtypes.issubset(supported_dtypes):
+            elif want_dtype_objs is not None and not want_dtype_objs.issubset(supported_dtypes):
                 return False
         return True
 

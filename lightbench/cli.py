@@ -7,9 +7,11 @@ from pathlib import Path
 import typer
 
 from lightbench.hpo import HPOConfig
+from lightbench.precision import available_precisions, resolve_precision
 from lightbench.runner import RunConfig
 from lightbench.runner import run as run_benchmark
-from lightbench.scoring import BenchmarkResult
+from lightbench.schedule import available_schedules, resolve_schedule
+from lightbench.scoring import BenchmarkResult, _format_markdown_or_text
 from lightbench.task import suite as get_suite
 from lightbench.types import dtype_name
 
@@ -36,21 +38,77 @@ def tasks(
         d0, d1 = t.describe_difficulty(0.0), t.describe_difficulty(1.0)
         dts = ",".join(sorted(dtype_name(d) for d in m.supported_dtypes))
         rows.append([m.family, m.name, str(m.default_steps), f"{d0} -> {d1}", dts, ",".join(sorted(m.tags))])
-
-    from lightbench.scoring import _format_markdown_or_text
-
     typer.echo(_format_markdown_or_text(headers, rows, markdown))
 
 
 @app.command()
+def precisions() -> None:
+    """List built-in precision, mixed-precision, stochastic-rounding, and quantization presets."""
+    headers = ["Preset", "Param Dtype", "Compute Dtype", "Param Quant", "Grad Quant", "Post-Step Quant"]
+    rows = []
+    for name in available_precisions():
+        p = resolve_precision(name)
+        rows.append(
+            [
+                p.name,
+                dtype_name(p.param_dtype),
+                dtype_name(p.compute_dtype),
+                "yes" if p.param_quant else "-",
+                "yes" if p.grad_quant else "-",
+                "yes" if p.post_step_quant else "-",
+            ]
+        )
+    typer.echo(_format_markdown_or_text(headers, rows, False))
+
+
+@app.command()
+def schedules() -> None:
+    """List built-in learning-rate schedule presets."""
+    headers = ["Preset", "Warmup", "mult@0%", "mult@50%", "mult@100%"]
+    rows = []
+    ref_steps = 100
+    for name in available_schedules():
+        s = resolve_schedule(name)
+        rows.append(
+            [
+                s.name,
+                f"{s.warmup_frac * 100:.0f}%",
+                f"{s.fn(0, ref_steps):.3f}",
+                f"{s.fn(ref_steps // 2, ref_steps):.3f}",
+                f"{s.fn(ref_steps - 1, ref_steps):.3f}",
+            ]
+        )
+    typer.echo(_format_markdown_or_text(headers, rows, False))
+
+
+@app.command()
 def run(
-    opt: list[str] = typer.Option(..., "--opt", help="Optimizer name(s), e.g. SGD, SGDM, AdamW, SOAP."),
-    dtype: list[str] = typer.Option(["float32"], "--dtype", help="Dtype(s), e.g. float32, bfloat16, float16, float64."),
+    opt: list[str] = typer.Option(..., "--opt", help="Optimizer name(s), e.g. SGD, AdamW, hb:SOAP, hb:Muon."),
+    hpo: list[str] = typer.Option(
+        ["zoom_sha"],
+        "--hpo",
+        help="HPO preset(s): zoom_sha, sha, hyperband, sobol, random, tpe, cmaes, gp, transfer:<name>.",
+    ),
+    precision: list[str] = typer.Option(
+        [], "--precision", help="Precision/quantization preset(s), e.g. float32, amp_bf16, bf16_sr, grad_fp8_e4m3."
+    ),
+    dtype: list[str] = typer.Option(
+        [], "--dtype", help="Alias for --precision (e.g. float32, bfloat16, float16, float64)."
+    ),
+    storage: list[str] = typer.Option(
+        ["float32"], "--storage", help="HeavyBall optimizer-state storage: float32, bfloat16, bf16+8, bf16+16."
+    ),
+    schedule: list[str] = typer.Option(
+        ["constant"],
+        "--schedule",
+        help="LR schedule preset(s): constant, warmup_constant, cosine, cosine_zero, wsd, linear, inv_sqrt.",
+    ),
+    budget: float | None = typer.Option(None, "--budget", help="Optional fixed HPO budget in full-run equivalents."),
     family: list[str] = typer.Option([], "--family", help="Restrict to task family/families."),
     tag: list[str] = typer.Option([], "--tag", help="Require task tag(s)."),
     task: list[str] = typer.Option([], "--task", help="Restrict to specific task name(s)."),
     mode: str = typer.Option("rank", "--mode", help="Racing mode: rank | best | full."),
-    top_k: int = typer.Option(1, "--top-k", help="Keep top-k optimizers in --mode best."),
+    top_k: int = typer.Option(1, "--top-k", help="Keep top-k candidates in --mode best."),
     tol: float = typer.Option(0.05, "--tol", help="Per-cell difficulty bracket width target."),
     max_eval_width: float = typer.Option(0.04, "--max-eval-width", help="Aggregate eval bracket width target."),
     weight_by: str = typer.Option("family", "--weight-by", help="Weighting: family | task."),
@@ -58,9 +116,12 @@ def run(
     seeds: int = typer.Option(1, "--seeds", help="Number of random seeds per task."),
     step_scale: float = typer.Option(1.0, "--steps-scale", help="Multiply each task's default steps."),
     weight_decay: float = typer.Option(0.0, "--weight-decay", help="Weight decay passed to optimizers."),
-    explore_configs: int = typer.Option(16, "--explore-configs", help="Global Sobol configs per probe."),
+    workers: int = typer.Option(1, "--workers", help="Parallel CPU worker processes."),
+    explore_configs: int | None = typer.Option(
+        None, "--explore-configs", help="Override zoom_sha Sobol explore configs."
+    ),
     warm_configs: int = typer.Option(6, "--warm-configs", help="Warm-start configs per probe."),
-    zoom_configs: int = typer.Option(8, "--zoom-configs", help="Local zoom configs per probe."),
+    zoom_configs: int | None = typer.Option(None, "--zoom-configs", help="Override zoom_sha local zoom configs."),
     max_probes: int | None = typer.Option(None, "--max-probes", help="Optional cap on new probes."),
     timeout: float | None = typer.Option(None, "--timeout", help="Optional wall-clock timeout in seconds."),
     device: str = typer.Option("auto", "--device", help="Device: auto | cpu | cuda."),
@@ -69,12 +130,17 @@ def run(
     markdown: bool = typer.Option(False, "--markdown", help="Format tables as Markdown."),
     quiet: bool = typer.Option(False, "--quiet", help="Suppress per-probe progress lines."),
 ) -> None:
-    """Run LightBench 2.0 with global-efficiency racing and interval bisection."""
+    """Run LightBench 2.0 across optimizers, HPO algorithms, precisions, and storage modes."""
+    eff_precisions = precision or dtype or ["float32"]
+    req_dtypes = set()
+    for p in eff_precisions:
+        req_dtypes.update(resolve_precision(p).required_dtypes())
+
     s = get_suite(
         tasks=task or None,
         families=family or None,
         tags=tag or None,
-        dtypes=dtype,
+        dtypes=req_dtypes,
     )
     if len(s) == 0:
         raise typer.BadParameter("No tasks matched the requested filters.")
@@ -89,17 +155,28 @@ def run(
         seeds=seeds,
         step_scale=step_scale,
         weight_decay=weight_decay,
+        workers=workers,
         max_probes=max_probes,
         timeout_seconds=timeout,
         hpo=HPOConfig(
             explore_configs=explore_configs,
             warm_configs=warm_configs,
             zoom_configs=zoom_configs,
+            budget=budget,
         ),
         cache_path=output,
         verbose=not quiet,
     )
-    res = run_benchmark(opt, s, dtypes=dtype, device=device, config=cfg)
+    res = run_benchmark(
+        opt,
+        s,
+        hpos=hpo,
+        precisions=eff_precisions,
+        storages=storage,
+        schedules=schedule,
+        device=device,
+        config=cfg,
+    )
     ratings = res.aggregate(group_by="none", weight_by=weight_by, agg=agg)
     typer.echo("\n" + res.format_table(ratings, markdown=markdown))
     if matrix:
@@ -108,29 +185,41 @@ def run(
 
 @app.command()
 def report(
-    files: list[Path] = typer.Argument(..., help="One or more LightBench 2.0 JSONL files."),
-    opt: list[str] = typer.Option([], "--opt", help="Filter to optimizer(s)."),
-    dtype: list[str] = typer.Option([], "--dtype", help="Filter to dtype(s), e.g. bf16."),
+    files: list[Path] = typer.Argument(..., help="One or more LightBench 2.0/2.1 JSONL files."),
+    candidate: list[str] = typer.Option([], "--candidate", help="Filter to candidate label(s)."),
+    opt: list[str] = typer.Option([], "--opt", help="Filter to optimizer name(s)."),
+    hpo: list[str] = typer.Option([], "--hpo", help="Filter to HPO name(s)."),
+    precision: list[str] = typer.Option([], "--precision", help="Filter to precision preset(s)."),
+    dtype: list[str] = typer.Option([], "--dtype", help="Alias for --precision."),
+    storage: list[str] = typer.Option([], "--storage", help="Filter to storage mode(s)."),
+    schedule: list[str] = typer.Option([], "--schedule", help="Filter to LR schedule preset(s)."),
     family: list[str] = typer.Option([], "--family", help="Filter to family/families."),
     tag: list[str] = typer.Option([], "--tag", help="Require tag(s)."),
-    group_by: str = typer.Option("none", "--group-by", help="Group by: none | family | dtype | task."),
+    group_by: str = typer.Option(
+        "none", "--group-by", help="Group by: none | family | task | optimizer | hpo | precision | storage | schedule."
+    ),
     weight_by: str = typer.Option("family", "--weight-by", help="Weighting: family | task."),
     agg: str = typer.Option("mean", "--agg", help="Aggregation: mean | pmean."),
     compare: str | None = typer.Option(None, "--compare", help="Pairwise comparison formatted as A,B."),
     matrix: bool = typer.Option(False, "--matrix", help="Print per-task matrix."),
     markdown: bool = typer.Option(False, "--markdown", help="Format tables as Markdown."),
 ) -> None:
-    """Filter, group, aggregate, and compare saved LightBench 2.0 JSONL logs."""
+    """Filter, group, aggregate, and compare saved LightBench JSONL logs."""
+    eff_prec = precision or dtype or None
     res = BenchmarkResult.load(*files).filter(
+        candidates=candidate or None,
         optimizers=opt or None,
-        dtypes=dtype or None,
+        hpos=hpo or None,
+        precisions=eff_prec,
+        storages=storage or None,
+        schedules=schedule or None,
         families=family or None,
         tags=tag or None,
     )
     if compare is not None:
         parts = [p.strip() for p in compare.split(",")]
         if len(parts) != 2:
-            raise typer.BadParameter("--compare must be formatted as 'OPT_A,OPT_B'.")
+            raise typer.BadParameter("--compare must be formatted as 'CAND_A,CAND_B'.")
         cmp = res.compare(parts[0], parts[1], weight_by=weight_by, agg=agg)
         typer.echo(
             f"{cmp.a} - {cmp.b}: delta={cmp.delta:+.2f} "

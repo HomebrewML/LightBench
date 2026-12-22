@@ -1,4 +1,4 @@
-"""Verify all 24 LightBench 2.0 tasks across dtypes, gradients, isolation, and compaction."""
+"""Verify all 23 LightBench 2.0 tasks across dtypes, nonzero gradients, isolation, and closure safety."""
 
 from __future__ import annotations
 
@@ -15,8 +15,9 @@ TASKS = lightbench.available()
 DTYPES = (torch.float64, torch.float32, torch.bfloat16, torch.float16)
 
 
-def test_task_count_and_families() -> None:
-    assert len(TASKS) == 24
+def test_task_count_families_and_matrix_balance() -> None:
+    assert len(TASKS) == 23
+    assert "transformer_induction" in TASKS
     s = lightbench.suite()
     assert set(s.families) == {
         "conditioning",
@@ -26,25 +27,23 @@ def test_task_count_and_families() -> None:
         "non_stationary",
         "stochastic",
     }
+    matrix_tasks = s.filter(tags=["matrix"])
+    assert len(matrix_tasks) >= 18
 
 
 def test_suite_filtering() -> None:
-    cond = lightbench.suite(families=["conditioning"])
-    assert len(cond) == 6
-    prec = lightbench.suite(tags=["precision"])
-    assert prec.names == ("precision_swamping",)
+    assert len(lightbench.suite(families=["conditioning"])) == 6
+    assert lightbench.suite(tags=["precision"]).names == ("precision_swamping",)
+    assert len(lightbench.suite(tags=["second_order"])) == 3
+    assert len(lightbench.suite(exclude_families=["neural"])) == 18
+    assert len(lightbench.suite(dtypes=["bf16"])) == 23
     convex = lightbench.suite(tags=["convex"])
-    assert len(convex) > 0
-    assert all("convex" in t.meta.tags for t in convex)
-    no_neural = lightbench.suite(exclude_families=["neural"])
-    assert len(no_neural) == 20
-    bf16 = lightbench.suite(dtypes=["bf16"])
-    assert len(bf16) == 24
+    assert convex and all("convex" in t.meta.tags for t in convex)
 
 
 @pytest.mark.parametrize("task_name", TASKS)
 @pytest.mark.parametrize("difficulty", (0.0, 0.5, 1.0))
-def test_task_init_and_grad_float32(task_name: str, difficulty: float) -> None:
+def test_task_init_and_nonzero_grad_float32(task_name: str, difficulty: float) -> None:
     task = lightbench.get_task(task_name)
     assert isinstance(task.describe_difficulty(difficulty), str)
     tpl = task.build_template(difficulty, torch.device("cpu"), torch.float32, seed=0)
@@ -56,41 +55,63 @@ def test_task_init_and_grad_float32(task_name: str, difficulty: float) -> None:
     replicas = tpl.spawn_replicas(3)
     state = tpl.new_state(3)
     gen = torch.Generator(device="cpu").manual_seed(42)
-    batch = tpl.sample_batch(0, gen)
-    stacked = tuple(torch.stack([r[k] for r in replicas], dim=0) for k in range(len(replicas[0])))
-    losses = tpl.loss_batch(stacked, batch, 0, state)
-    assert losses.shape == (3,)
-    assert torch.isfinite(losses).all(), f"{task_name} d={difficulty}: non-finite loss {losses}"
-    losses.sum().backward()
-    for r in replicas:
-        for p in r:
-            assert p.grad is not None
-            assert p.dtype == torch.float32
-            assert torch.isfinite(p.grad).all(), f"{task_name} d={difficulty}: non-finite grad"
+    max_draws = 32 if "sparse" in task.meta.tags else 1
+    total_grad_norm = 0.0
+    for draw in range(max_draws):
+        for r in replicas:
+            for p in r:
+                p.grad = None
+        batch = tpl.sample_batch(draw, gen)
+        stacked = tuple(torch.stack([r[k] for r in replicas], dim=0) for k in range(len(replicas[0])))
+        losses = tpl.loss_batch(stacked, batch, draw, state)
+        assert losses.shape == (3,)
+        assert torch.isfinite(losses).all(), f"{task_name} d={difficulty}: non-finite loss {losses}"
+        losses.sum().backward()
+        total_grad_norm = 0.0
+        for r in replicas:
+            for p in r:
+                assert p.grad is not None and p.dtype == torch.float32
+                assert torch.isfinite(p.grad).all(), f"{task_name} d={difficulty}: non-finite grad"
+                total_grad_norm += float(p.grad.float().norm().item())
+        if total_grad_norm > 0.0:
+            break
+    assert total_grad_norm > 0.0, f"{task_name} d={difficulty}: zero total gradient norm in fp32"
 
 
 @pytest.mark.parametrize("task_name", TASKS)
 @pytest.mark.parametrize("dt", DTYPES)
-def test_task_multi_dtype_finite(task_name: str, dt: torch.dtype) -> None:
+def test_task_multi_dtype_finite_and_nonzero_grad(task_name: str, dt: torch.dtype) -> None:
     task = lightbench.get_task(task_name)
     if dt not in ALL_DTYPES or dt not in task.meta.supported_dtypes:
         pytest.skip(f"{dtype_name(dt)} unsupported")
-    tpl = task.build_template(0.5, torch.device("cpu"), dt, seed=1)
-    assert math.isfinite(tpl.init_metric)
-    replicas = tpl.spawn_replicas(2)
-    state = tpl.new_state(2)
-    gen = torch.Generator(device="cpu").manual_seed(7)
-    batch = tpl.sample_batch(0, gen)
-    stacked = tuple(torch.stack([r[k] for r in replicas], dim=0) for k in range(len(replicas[0])))
-    losses = tpl.loss_batch(stacked, batch, 0, state)
-    assert losses.dtype == dt
-    assert torch.isfinite(losses).all(), f"{task_name} {dtype_name(dt)}: non-finite loss {losses}"
-    losses.sum().backward()
-    for r in replicas:
-        for p in r:
-            assert p.dtype == dt
-            assert p.grad is not None and p.grad.dtype == dt
-            assert torch.isfinite(p.grad).all(), f"{task_name} {dtype_name(dt)}: non-finite grad"
+    for diff in (0.0, 1.0):
+        tpl = task.build_template(diff, torch.device("cpu"), dt, seed=1)
+        assert math.isfinite(tpl.init_metric)
+        replicas = tpl.spawn_replicas(2)
+        state = tpl.new_state(2)
+        gen = torch.Generator(device="cpu").manual_seed(7)
+        max_draws = 32 if "sparse" in task.meta.tags else 1
+        total_gn = 0.0
+        for draw in range(max_draws):
+            for r in replicas:
+                for p in r:
+                    p.grad = None
+            batch = tpl.sample_batch(draw, gen)
+            stacked = tuple(torch.stack([r[k] for r in replicas], dim=0) for k in range(len(replicas[0])))
+            losses = tpl.loss_batch(stacked, batch, draw, state)
+            assert losses.dtype == dt
+            assert torch.isfinite(losses).all(), f"{task_name} d={diff} {dtype_name(dt)}: non-finite loss {losses}"
+            losses.sum().backward()
+            total_gn = 0.0
+            for r in replicas:
+                for p in r:
+                    assert p.dtype == dt
+                    assert p.grad is not None and p.grad.dtype == dt
+                    assert torch.isfinite(p.grad).all(), f"{task_name} d={diff} {dtype_name(dt)}: non-finite grad"
+                    total_gn += float(p.grad.float().norm().item())
+            if total_gn > 0.0:
+                break
+        assert total_gn > 0.0, f"{task_name} d={diff} {dtype_name(dt)}: zero gradient (underflow)"
 
 
 @pytest.mark.parametrize("task_name", TASKS)
@@ -107,7 +128,6 @@ def test_batched_replica_isolation_and_nan_safety(task_name: str) -> None:
     losses = tpl.loss_batch(stacked, batch, 0, state)
     losses.sum().backward()
 
-    # Replica 0 gradient must match standalone single-replica gradient bit-for-bit (within fp32 reduction tol).
     solo = [torch.nn.Parameter(p.detach().clone()) for p in replicas[0]]
     solo_state = tpl.new_state(1)
     solo_loss = tpl.loss_batch(tuple(p.unsqueeze(0) for p in solo), batch, 0, solo_state)[0]
@@ -116,11 +136,23 @@ def test_batched_replica_isolation_and_nan_safety(task_name: str) -> None:
         assert p_b.grad is not None and p_s.grad is not None
         assert torch.allclose(p_b.grad, p_s.grad, rtol=1e-5, atol=1e-6)
 
-    # Test TaskState.compact works cleanly when dropping replica 2.
     if state.tensors:
         state.compact(torch.tensor([0, 1], dtype=torch.long))
         for k, v in state.tensors.items():
             assert v.shape[state.batch_dims.get(k, 0)] == 2
+
+
+@pytest.mark.parametrize("task_name", ("correlated_noise", "moving_target", "stale_gradients"))
+def test_stateful_tasks_closure_double_call_idempotent(task_name: str) -> None:
+    tpl = get_template(task_name, 0.5, "cpu", torch.float32, seed=2)
+    replicas = tpl.spawn_replicas(2)
+    state = tpl.new_state(2)
+    gen = torch.Generator(device="cpu").manual_seed(99)
+    batch = tpl.sample_batch(0, gen)
+    stacked = tuple(torch.stack([r[k] for r in replicas], dim=0) for k in range(len(replicas[0])))
+    l1 = tpl.loss_batch(stacked, batch, 0, state).detach().clone()
+    l2 = tpl.loss_batch(stacked, batch, 0, state).detach().clone()
+    assert torch.allclose(l1, l2, rtol=1e-6, atol=1e-7)
 
 
 def test_continual_plasticity_respects_steps() -> None:

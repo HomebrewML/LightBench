@@ -1,4 +1,4 @@
-"""Batched neural network capability tasks: depth, sequence memory, generalization, plasticity."""
+"""Batched neural network capability tasks: depth, GRU memory, attention recall, plasticity, Transformer induction."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ class DeepChain(Task):
         tags=frozenset({"non_convex", "stochastic", "neural", "matrix"}),
         default_steps=1536,
         cost_hint=3.0,
+        stochastic=True,
     )
 
     @classmethod
@@ -87,6 +88,7 @@ class XorMemory(Task):
         tags=frozenset({"non_convex", "stochastic", "neural", "matrix", "sequence"}),
         default_steps=1024,
         cost_hint=5.0,
+        stochastic=True,
     )
 
     @classmethod
@@ -137,73 +139,99 @@ class XorMemory(Task):
         ).mean(dim=-1)
 
 
+def _sample_assoc_recall(
+    n: int,
+    k_pairs: int,
+    dim: int,
+    key_transform: Tensor,
+    gen: torch.Generator,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[Tensor, Tensor, Tensor]:
+    raw_keys = F.normalize(torch.randn((n, k_pairs, dim), generator=gen, dtype=torch.float32), dim=-1)
+    keys = raw_keys @ key_transform
+    vals = F.normalize(torch.randn((n, k_pairs, dim), generator=gen, dtype=torch.float32), dim=-1) * math.sqrt(dim)
+    idx = torch.randint(0, k_pairs, (n,), generator=gen)
+    rows = torch.arange(n)
+    q_key = keys[rows, idx]
+    target = vals[rows, idx]
+    kv = torch.cat([keys, vals], dim=-1)
+    q_tok = torch.cat([q_key, torch.zeros_like(q_key)], dim=-1)
+    return (
+        kv.to(device=device, dtype=dtype),
+        q_tok.to(device=device, dtype=dtype),
+        target.to(device=device, dtype=dtype),
+    )
+
+
 @register
-class ModularGeneralization(Task):
+class AttentionRecall(Task):
     meta = TaskMeta(
-        name="modular_generalization",
+        name="attention_recall",
         family="neural",
-        summary="Modular addition (a+b mod 47) generalization with shrinking disjoint training split.",
-        tags=frozenset({"non_convex", "stochastic", "neural", "matrix", "generalization"}),
-        default_steps=2048,
-        cost_hint=3.5,
-        stagnation_pruning=False,
+        summary="Batched 1-layer RMSNorm+Attention associative recall (K=4 to 32 pairs, rotated key anisotropy).",
+        tags=frozenset({"non_convex", "stochastic", "neural", "matrix", "attention"}),
+        default_steps=1024,
+        cost_hint=2.5,
+        stochastic=True,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"train={100.0 * (0.85 - 0.50 * d):.0f}%"
+        return f"K={round(4.0 + 28.0 * d)},κ=1e{1.5 * d:.1f}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
-        self.p = 47
-        self.train_frac = 0.85 - 0.50 * difficulty
-        gen = make_cpu_generator(seed, salt=62)
-        perm = torch.randperm(self.p * self.p, generator=gen)
-        self.n_train = max(64, round(self.p * self.p * self.train_frac))
+        self.k_pairs = round(4.0 + 28.0 * difficulty)
+        self.dim, self.batch_size = 16, 32
+        self.in_dim = 2 * self.dim
+        self.inv_sqrt_d = 1.0 / math.sqrt(self.dim)
+        gen = make_cpu_generator(seed, salt=64)
+        q_key, _ = torch.linalg.qr(torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64))
+        key_eigs = torch.logspace(0.0, -1.5 * difficulty, self.dim, dtype=torch.float64)
+        self.key_transform = (q_key @ torch.diag(key_eigs) @ q_key.T).to(dtype=torch.float32)
+        s_in = 1.0 / math.sqrt(self.in_dim)
+        s_d = 1.0 / math.sqrt(self.dim)
+        w_q = torch.randn(self.in_dim, self.dim, generator=gen, dtype=torch.float64) * s_in
+        w_k = torch.randn(self.in_dim, self.dim, generator=gen, dtype=torch.float64) * s_in
+        w_v = torch.randn(self.in_dim, self.dim, generator=gen, dtype=torch.float64) * s_in
+        w_o = torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64) * s_d
+        ln_w = torch.ones(self.in_dim, dtype=torch.float64)
+        self.kv_val, self.q_val, self.y_val = _sample_assoc_recall(
+            128, self.k_pairs, self.dim, self.key_transform, gen, device, dtype
+        )
+        super().__init__(difficulty, device, dtype, seed, (w_q, w_k, w_v, w_o, ln_w), target_metric=0.05)
 
-        def _split(idx: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-            a, b = idx // self.p, idx % self.p
-            return a.to(device), b.to(device), ((a + b) % self.p).to(device)
+    def _rmsnorm(self, x: Tensor, gain: Tensor) -> Tensor:
+        eps = 1e-3 if x.dtype == torch.float16 else 1e-5
+        return x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps) * gain
 
-        self.train_a, self.train_b, self.train_y = _split(perm[: self.n_train])
-        self.val_a, self.val_b, self.val_y = _split(perm[self.n_train :])
-        emb_dim, hid = 16, 64
-        emb = torch.randn(self.p, emb_dim, generator=gen, dtype=torch.float64) * 0.5
-        w1 = torch.randn(2 * emb_dim, hid, generator=gen, dtype=torch.float64) * math.sqrt(2.0 / (2 * emb_dim))
-        b1 = torch.zeros(hid, dtype=torch.float64)
-        w2 = torch.randn(hid, self.p, generator=gen, dtype=torch.float64) * (1.0 / math.sqrt(hid))
-        b2 = torch.zeros(self.p, dtype=torch.float64)
-        super().__init__(difficulty, device, dtype, seed, (emb, w1, b1, w2, b2), target_metric=0.05)
-
-    def _forward(self, stacked: tuple[Tensor, ...], a: Tensor, b: Tensor) -> Tensor:
-        emb, w1, b1, w2, b2 = stacked
-        h = F.relu(torch.bmm(torch.cat([emb[:, a, :], emb[:, b, :]], dim=-1), w1) + b1.unsqueeze(1))
-        return torch.bmm(h, w2) + b2.unsqueeze(1)
+    def _forward(self, stacked: tuple[Tensor, ...], kv: Tensor, q_tok: Tensor) -> Tensor:
+        w_q, w_k, w_v, w_o, ln_w = stacked
+        bsz = w_q.shape[0]
+        kv_n = self._rmsnorm(kv.unsqueeze(0).expand(bsz, -1, -1, -1), ln_w.view(bsz, 1, 1, -1))
+        q_n = self._rmsnorm(q_tok.unsqueeze(0).expand(bsz, -1, -1), ln_w.unsqueeze(1))
+        q = torch.bmm(q_n, w_q)  # (B, N, D)
+        k = torch.einsum("bnkf,bfd->bnkd", kv_n, w_k)
+        v = torch.einsum("bnkf,bfd->bnkd", kv_n, w_v)
+        scores = torch.einsum("bnd,bnkd->bnk", q, k) * self.inv_sqrt_d
+        attn = F.softmax(scores, dim=-1)
+        ctx = torch.einsum("bnk,bnkd->bnd", attn, v)
+        return torch.bmm(ctx, w_o)
 
     def sample_batch(self, step: int, gen: torch.Generator) -> tuple[Tensor, Tensor, Tensor]:
-        if self.n_train <= 256:
-            return self.train_a, self.train_b, self.train_y
-        idx = torch.randint(0, self.n_train, (256,), generator=gen, device="cpu").to(self.device)
-        return self.train_a[idx], self.train_b[idx], self.train_y[idx]
+        return _sample_assoc_recall(
+            self.batch_size, self.k_pairs, self.dim, self.key_transform, gen, self.device, self.dtype
+        )
 
     def loss_batch(
         self, stacked: tuple[Tensor, ...], batch: tuple[Tensor, Tensor, Tensor], step: int, state: TaskState
     ) -> Tensor:
-        a, b, y = batch
-        logits = self._forward(stacked, a, b)
-        bsz, n_s, n_c = logits.shape
-        tgt = y.unsqueeze(0).expand(bsz, n_s)
-        return (
-            F.cross_entropy(logits.reshape(bsz * n_s, n_c), tgt.reshape(bsz * n_s), reduction="none")
-            .view(bsz, n_s)
-            .mean(dim=-1)
-        )
+        pred = self._forward(stacked, batch[0], batch[1])
+        return (pred - batch[2].unsqueeze(0)).square().mean(dim=(-1, -2))
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
-        return (
-            (self._forward(stacked, self.val_a, self.val_b).argmax(dim=-1) != self.val_y.unsqueeze(0))
-            .float()
-            .mean(dim=-1)
-        )
+        pred = self._forward(stacked, self.kv_val, self.q_val)
+        return (pred - self.y_val.unsqueeze(0)).square().mean(dim=(-1, -2))
 
 
 @register
@@ -211,37 +239,55 @@ class ContinualPlasticity(Task):
     meta = TaskMeta(
         name="continual_plasticity",
         family="neural",
-        summary="2-layer ReLU MLP adapting across 2 to 8 sequential orthogonal teacher tasks.",
+        summary="3-layer ReLU MLP adapting across 2 to 16 sequential realizable ReLU teacher tasks.",
         tags=frozenset({"non_convex", "non_stationary", "neural", "matrix", "plasticity"}),
-        default_steps=2048,
-        cost_hint=3.5,
+        default_steps=1024,
+        cost_hint=3.0,
         stagnation_pruning=False,
+        stochastic=True,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"phases={round(2.0 + 6.0 * d)}"
+        return f"phases={round(2.0 + 14.0 * d)}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
-        self.phases = round(2.0 + 6.0 * difficulty)
-        self.in_dim, self.hid_dim, self.batch_size = 16, 48, 64
+        self.phases = round(2.0 + 14.0 * difficulty)
+        self.in_dim, self.hid_dim, self.t_hid, self.batch_size = 16, 32, 12, 64
         self.phase_len = max(1, self.meta.default_steps // self.phases)
         gen = make_cpu_generator(seed, salt=63)
         w1 = torch.randn(self.in_dim, self.hid_dim, generator=gen, dtype=torch.float64) * math.sqrt(2.0 / self.in_dim)
         b1 = torch.zeros(self.hid_dim, dtype=torch.float64)
-        w2 = torch.randn(self.hid_dim, self.in_dim, generator=gen, dtype=torch.float64) * (
+        w2 = torch.randn(self.hid_dim, self.hid_dim, generator=gen, dtype=torch.float64) * math.sqrt(2.0 / self.hid_dim)
+        b2 = torch.zeros(self.hid_dim, dtype=torch.float64)
+        w3 = torch.randn(self.hid_dim, self.in_dim, generator=gen, dtype=torch.float64) * (
             1.0 / math.sqrt(self.hid_dim)
         )
-        b2 = torch.zeros(self.in_dim, dtype=torch.float64)
-        self.teachers = tuple(
-            torch.linalg.qr(torch.randn(self.in_dim, self.in_dim, generator=gen, dtype=torch.float64))[0].to(
-                device=device, dtype=dtype
+        b3 = torch.zeros(self.in_dim, dtype=torch.float64)
+        x_val = torch.randn(256, self.in_dim, generator=gen, dtype=torch.float64)
+        teachers: list[tuple[Tensor, Tensor, Tensor]] = []
+        y_vals: list[Tensor] = []
+        for _ in range(self.phases):
+            t1 = torch.randn(self.in_dim, self.t_hid, generator=gen, dtype=torch.float64) * math.sqrt(2.0 / self.in_dim)
+            tb1 = torch.randn(self.t_hid, generator=gen, dtype=torch.float64) * 0.5
+            t2 = torch.randn(self.t_hid, self.in_dim, generator=gen, dtype=torch.float64) * (
+                1.0 / math.sqrt(self.t_hid)
             )
-            for _ in range(self.phases)
-        )
-        self.x_val = torch.randn(256, self.in_dim, generator=gen, dtype=torch.float64).to(device=device, dtype=dtype)
-        self.y_vals = tuple(torch.tanh(self.x_val @ q) for q in self.teachers)
-        super().__init__(difficulty, device, dtype, seed, (w1, b1, w2, b2), target_metric=0.05)
+            y0 = F.relu(x_val @ t1 + tb1) @ t2
+            rms = max(float(y0.square().mean().sqrt().item()), 1e-6)
+            t2 = t2 / rms
+            teachers.append(
+                (
+                    t1.to(device=device, dtype=dtype),
+                    tb1.to(device=device, dtype=dtype),
+                    t2.to(device=device, dtype=dtype),
+                )
+            )
+            y_vals.append((y0 / rms).to(device=device, dtype=dtype))
+        self.teachers = tuple(teachers)
+        self.x_val = x_val.to(device=device, dtype=dtype)
+        self.y_vals = tuple(y_vals)
+        super().__init__(difficulty, device, dtype, seed, (w1, b1, w2, b2, w3, b3), target_metric=0.06)
 
     def new_state(self, n: int, steps: int | None = None) -> TaskState:
         return TaskState(shared={"phase_len": max(1, (steps or self.meta.default_steps) // self.phases)})
@@ -250,9 +296,11 @@ class ContinualPlasticity(Task):
         return min(step // state.shared.get("phase_len", self.phase_len), self.phases - 1)
 
     def _forward(self, stacked: tuple[Tensor, ...], x: Tensor) -> Tensor:
-        w1, b1, w2, b2 = stacked
+        w1, b1, w2, b2, w3, b3 = stacked
         xb = x.unsqueeze(0).expand(w1.shape[0], -1, -1)
-        return torch.bmm(F.relu(torch.bmm(xb, w1) + b1.unsqueeze(1)), w2) + b2.unsqueeze(1)
+        h = F.relu(torch.bmm(xb, w1) + b1.unsqueeze(1))
+        h = F.relu(torch.bmm(h, w2) + b2.unsqueeze(1))
+        return torch.bmm(h, w3) + b3.unsqueeze(1)
 
     def sample_batch(self, step: int, gen: torch.Generator) -> Tensor:
         return torch.randn(self.batch_size, self.in_dim, generator=gen, dtype=torch.float32).to(
@@ -260,10 +308,139 @@ class ContinualPlasticity(Task):
         )
 
     def loss_batch(self, stacked: tuple[Tensor, ...], batch: Tensor, step: int, state: TaskState) -> Tensor:
-        y = torch.tanh(batch @ self.teachers[self._phase(step, state)])
+        t1, tb1, t2 = self.teachers[self._phase(step, state)]
+        y = F.relu(batch @ t1 + tb1) @ t2
         return (self._forward(stacked, batch) - y.unsqueeze(0)).square().mean(dim=(-1, -2))
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
         phase = self._phase(step, state)
         mse = (self._forward(stacked, self.x_val) - self.y_vals[phase].unsqueeze(0)).square().mean(dim=(-1, -2))
         return mse + float(self.phases - 1 - phase)
+
+
+def _sample_fixed_q_induction(
+    n: int, k_pairs: int, q_num: int, vocab: int, gen: torch.Generator, device: torch.device
+) -> tuple[Tensor, Tensor]:
+    keys = torch.rand(n, vocab, generator=gen).argsort(dim=-1)[:, :k_pairs]
+    vals = vocab + torch.randint(0, vocab, (n, k_pairs), generator=gen)
+    q_sel = torch.rand(n, k_pairs, generator=gen).argsort(dim=-1)[:, :q_num]
+    q_keys = keys.gather(1, q_sel)
+    q_vals = vals.gather(1, q_sel)
+    prefix = torch.stack([keys, vals], dim=-1).reshape(n, 2 * k_pairs)
+    qblock = torch.stack([q_keys, q_vals], dim=-1).reshape(n, 2 * q_num)[:, :-1]
+    seq = torch.cat([prefix, qblock], dim=1)
+    return seq.to(device=device), (q_vals - vocab).to(device=device)
+
+
+@register
+class TransformerInduction(Task):
+    meta = TaskMeta(
+        name="transformer_induction",
+        family="neural",
+        summary="2-layer Pre-Norm Causal Transformer (RMSNorm+MHA+SwiGLU) solving fixed-query induction over K=2..8 pairs.",
+        tags=frozenset({"non_convex", "stochastic", "neural", "matrix", "attention", "transformer"}),
+        default_steps=1024,
+        cost_hint=3.5,
+        stochastic=True,
+    )
+
+    @classmethod
+    def describe_difficulty(cls, d: float) -> str:
+        k = round(2.0 + 6.0 * d)
+        return f"K={k},T={2 * k + 3}"
+
+    def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
+        self.k_pairs = round(2.0 + 6.0 * difficulty)
+        self.q_num = 2
+        self.vocab = 10
+        self.seq_len = 2 * self.k_pairs + 2 * self.q_num - 1
+        self.d_model, self.n_heads, self.d_ff = 24, 2, 32
+        self.head_dim = self.d_model // self.n_heads
+        self.inv_sqrt_hd = 1.0 / math.sqrt(self.head_dim)
+        self.batch_size = 32
+        gen = make_cpu_generator(seed, salt=66)
+
+        sd = 1.0 / math.sqrt(self.d_model)
+        sff = 1.0 / math.sqrt(self.d_ff)
+        params: list[Tensor] = [
+            torch.randn(2 * self.vocab, self.d_model, generator=gen, dtype=torch.float64) * 0.2,
+            torch.randn(self.seq_len, self.d_model, generator=gen, dtype=torch.float64) * 0.2,
+        ]
+        for _ in range(2):
+            params.extend(
+                [
+                    torch.ones(self.d_model, dtype=torch.float64),
+                    torch.randn(self.d_model, 3 * self.d_model, generator=gen, dtype=torch.float64) * sd,
+                    torch.randn(self.d_model, self.d_model, generator=gen, dtype=torch.float64) * (sd / math.sqrt(2.0)),
+                    torch.ones(self.d_model, dtype=torch.float64),
+                    torch.randn(self.d_model, 2 * self.d_ff, generator=gen, dtype=torch.float64) * sd,
+                    torch.randn(self.d_ff, self.d_model, generator=gen, dtype=torch.float64) * (sff / math.sqrt(2.0)),
+                ]
+            )
+        params.extend(
+            [
+                torch.ones(self.d_model, dtype=torch.float64),
+                torch.randn(self.d_model, self.vocab, generator=gen, dtype=torch.float64) * sd,
+            ]
+        )
+        self.causal_mask = torch.triu(
+            torch.ones(self.seq_len, self.seq_len, device=device, dtype=torch.bool), diagonal=1
+        )
+        self.q_idx = torch.arange(2 * self.k_pairs, self.seq_len, 2, device=device, dtype=torch.long)
+        self.x_val, self.y_val = _sample_fixed_q_induction(128, self.k_pairs, self.q_num, self.vocab, gen, device)
+        super().__init__(difficulty, device, dtype, seed, tuple(params), target_metric=0.15)
+
+    def _rmsnorm(self, x: Tensor, gain: Tensor) -> Tensor:
+        eps = 1e-3 if x.dtype == torch.float16 else 1e-5
+        return x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps) * gain.view(gain.shape[0], 1, 1, -1)
+
+    def _forward_query_logits(self, stacked: tuple[Tensor, ...], tokens: Tensor) -> Tensor:
+        tok_e, pos_e = stacked[0], stacked[1]
+        bsz = tok_e.shape[0]
+        n, t = tokens.shape
+        x = tok_e[:, tokens, :] + pos_e.unsqueeze(1)
+        idx = 2
+        for _ in range(2):
+            ln1, wqkv, wo, ln2, w12, w3 = stacked[idx : idx + 6]
+            idx += 6
+            h = self._rmsnorm(x, ln1)
+            qkv = torch.einsum("bntd,bdk->bntk", h, wqkv).view(bsz, n, t, 3, self.n_heads, self.head_dim)
+            q, k, v = qkv.unbind(dim=3)
+            scores = torch.einsum("bnthd,bnshd->bnhts", q, k) * self.inv_sqrt_hd
+            scores = scores.masked_fill(self.causal_mask, -1e4 if x.dtype == torch.float16 else -1e9)
+            attn = F.softmax(scores, dim=-1)
+            ctx = torch.einsum("bnhts,bnshd->bnthd", attn, v).reshape(bsz, n, t, self.d_model)
+            x = x + torch.einsum("bntd,bdk->bntk", ctx, wo)
+
+            h2 = self._rmsnorm(x, ln2)
+            gate, up = torch.einsum("bntd,bdk->bntk", h2, w12).chunk(2, dim=-1)
+            x = x + torch.einsum("bntf,bfd->bntd", F.silu(gate) * up, w3)
+
+        ln_f, lm_head = stacked[idx], stacked[idx + 1]
+        qh = self._rmsnorm(x[:, :, self.q_idx, :], ln_f)
+        return torch.einsum("bnkd,bdv->bnkv", qh, lm_head)
+
+    def sample_batch(self, step: int, gen: torch.Generator) -> tuple[Tensor, Tensor]:
+        return _sample_fixed_q_induction(self.batch_size, self.k_pairs, self.q_num, self.vocab, gen, self.device)
+
+    def loss_batch(
+        self, stacked: tuple[Tensor, ...], batch: tuple[Tensor, Tensor], step: int, state: TaskState
+    ) -> Tensor:
+        logits = self._forward_query_logits(stacked, batch[0])
+        bsz, n, k, v = logits.shape
+        targets = batch[1].unsqueeze(0).expand(bsz, n, k)
+        return (
+            F.cross_entropy(logits.reshape(bsz * n * k, v), targets.reshape(bsz * n * k), reduction="none")
+            .view(bsz, n * k)
+            .mean(dim=-1)
+        )
+
+    def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
+        logits = self._forward_query_logits(stacked, self.x_val)
+        bsz, n, k, v = logits.shape
+        targets = self.y_val.unsqueeze(0).expand(bsz, n, k)
+        return (
+            F.cross_entropy(logits.reshape(bsz * n * k, v), targets.reshape(bsz * n * k), reduction="none")
+            .view(bsz, n * k)
+            .mean(dim=-1)
+        )

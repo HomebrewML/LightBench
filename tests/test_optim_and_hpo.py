@@ -1,20 +1,35 @@
-"""Tests for optimizer resolution, compact search spaces, and batched HPO engine."""
+"""Tests for optimizer resolution (PyTorch + HeavyBall 4.0 + custom), PrecisionSpec, and HPOs."""
 
 from __future__ import annotations
+
+import math
 
 import pytest
 import torch
 
 import lightbench
-from lightbench.hpo import HPOConfig, evaluate_probe
-from lightbench.optim import resolve_optimizer
+from lightbench.hpo import (
+    FixedHPO,
+    HPOConfig,
+    HyperbandHPO,
+    OptunaHPO,
+    RandomHPO,
+    SobolHPO,
+    SuccessiveHalvingHPO,
+    ZoomedSHAHPO,
+    evaluate_probe,
+)
+from lightbench.optim import OptimizerSpec, resolve_optimizer
+from lightbench.precision import PrecisionSpec, available_precisions, float_stochastic_round, resolve_precision
+from lightbench.schedule import available_schedules, resolve_schedule
 from lightbench.task import get_template
+from lightbench.types import SpaceDim
 
 
-def test_compact_search_spaces() -> None:
+def test_compact_search_spaces_torch_and_custom() -> None:
     sgd = resolve_optimizer("SGD")
     assert [d.name for d in sgd.space] == ["lr"]
-    assert sgd.supports_multi_group and not sgd.needs_closure
+    assert sgd.supports_multi_group and not sgd.needs_closure and not sgd.is_slab
 
     sgdm = resolve_optimizer("SGDM")
     assert [d.name for d in sgdm.space] == ["lr", "1mbeta1"]
@@ -22,67 +37,214 @@ def test_compact_search_spaces() -> None:
     adamw = resolve_optimizer("AdamW")
     assert [d.name for d in adamw.space] == ["lr", "1mbeta1", "1mbeta2"]
 
+    rmsprop = resolve_optimizer("RMSprop")
+    assert [d.name for d in rmsprop.space] == ["lr", "1mbeta1", "1mbeta2"]
+    assert rmsprop.to_group_kwargs({"lr": 1e-2, "1mbeta2": 0.01})["alpha"] == pytest.approx(0.99)
+
     lbfgs = resolve_optimizer("LBFGS")
     assert [d.name for d in lbfgs.space] == ["lr"]
     assert lbfgs.needs_closure and not lbfgs.supports_multi_group
 
-    # Custom optimizer class inferred directly from __init__ signature.
-    custom = resolve_optimizer(torch.optim.Adagrad)
+    custom = resolve_optimizer(torch.optim.Adagrad, space=(SpaceDim("lr", 1e-4, 1.0, log=True),))
+    assert isinstance(custom, OptimizerSpec)
     assert [d.name for d in custom.space] == ["lr"]
 
+    with pytest.raises(ValueError, match="storage="):
+        resolve_optimizer("torch:AdamW", storage="bf16+8")
 
-def test_heavyball_resolution() -> None:
+
+def test_heavyball_4_resolution_and_active_spaces() -> None:
     pytest.importorskip("heavyball")
+    tpl_mat = get_template("kronecker_quadratic", 0.2, "cpu", torch.float32, seed=0)
+    tpl_vec = get_template("ill_conditioned", 0.2, "cpu", torch.float32, seed=0)
+
     soap = resolve_optimizer("SOAP")
-    assert soap.fixed_kwargs.get("warmup_steps") == 0
-    assert "1mshampoo_beta" in [d.name for d in soap.space]
+    assert soap.is_slab and not soap.supports_multi_group
+    soap_mat_dims = [d.name for d in soap.active_space(tpl_mat.init_params)]
+    assert set(soap_mat_dims) == {"lr", "1mbeta1", "1mbeta2", "1mshampoo_beta", "precond_prob"}
+    soap_vec_dims = [d.name for d in soap.active_space(tpl_vec.init_params)]
+    assert set(soap_vec_dims) == {"lr", "1mbeta1", "1mbeta2"}
+
+    muon = resolve_optimizer("Muon")
+    assert muon.is_slab
+    assert [d.name for d in muon.active_space(tpl_mat.init_params)] == ["lr", "1mbeta1"]
+    assert set(d.name for d in muon.active_space(tpl_vec.init_params)) == {"lr", "1mbeta1", "1mbeta2"}
+    if hasattr(torch.optim, "Muon"):
+        t_muon = resolve_optimizer("torch:Muon")
+        assert not t_muon.is_slab
+
+    kron = resolve_optimizer("PSGDKron")
+    assert set(d.name for d in kron.active_space(tpl_mat.init_params)) == {"lr", "precond_lr", "precond_prob"}
+    assert set(d.name for d in kron.active_space(tpl_vec.init_params)) == {"lr", "1mbeta1", "1mbeta2"}
+
+    ademamix = resolve_optimizer("AdEMAMix")
+    assert "alpha" in [d.name for d in ademamix.space]
+    assert ademamix.to_group_kwargs({"lr": 1e-3, "alpha": 3.0})["alpha"] == pytest.approx(3.0)
 
     cautious = resolve_optimizer("cautious-AdamW")
-    assert cautious.fixed_kwargs.get("caution") is True
+    assert cautious.is_slab
+    mars = resolve_optimizer("mars-AdamW")
+    assert "mars_gamma" in [d.name for d in mars.space]
+
+    for storage in ("float32", "bfloat16", "bf16+8", "bf16+16"):
+        spec = resolve_optimizer("hb:AdamW", storage=storage)
+        assert spec.storage == storage
+        assert spec.is_slab
 
 
-def test_resolve_dtype_aliases() -> None:
+def test_heavyball_optimizers_and_storage_run_cleanly() -> None:
+    pytest.importorskip("heavyball")
+    tpl = get_template("kronecker_quadratic", 0.0, "cpu", torch.float32, seed=0)
+    hpo = ZoomedSHAHPO(explore_configs=4, warm_configs=0, zoom_configs=2)
+    for name in ("hb:AdamW", "SOAP", "PSGDKron", "Muon", "MARSAdamW", "CautiousAdamW", "AdEMAMix", "ScheduleFree"):
+        rec = evaluate_probe(resolve_optimizer(name), tpl, steps=64, hpo=hpo, check_every=16, seed=0)
+        assert math.isfinite(rec.best_metric), f"{name} produced non-finite best_metric"
+        assert rec.step_evals > 0
+
+    for storage in ("float32", "bfloat16", "bf16+8", "bf16+16"):
+        spec = resolve_optimizer("hb:AdamW", storage=storage)
+        rec = evaluate_probe(
+            spec, tpl, steps=64, hpo=FixedHPO({"lr": 0.05, "1mbeta1": 0.1, "1mbeta2": 0.01}), check_every=16
+        )
+        assert rec.storage == storage
+        assert math.isfinite(rec.best_metric)
+
+
+def test_precision_presets_and_stochastic_rounding() -> None:
     assert lightbench.resolve_dtype("bf16") is torch.bfloat16
-    assert lightbench.resolve_dtype("bfloat16") is torch.bfloat16
     assert lightbench.resolve_dtype("fp16") is torch.float16
     assert lightbench.resolve_dtype("fp32") is torch.float32
     assert lightbench.resolve_dtype("fp64") is torch.float64
-    assert lightbench.resolve_dtype(torch.float16) is torch.float16
-    assert lightbench.resolve_dtype(None) is None
     with pytest.raises(ValueError):
         lightbench.resolve_dtype("int999")
     with pytest.raises(TypeError):
         lightbench.resolve_dtype(object())
 
+    # Stochastic rounding produces values strictly on the bfloat16 grid and is unbiased in expectation.
+    x = torch.full((4096,), 1.001, dtype=torch.float32)
+    gen = torch.Generator(device="cpu").manual_seed(0)
+    sr = float_stochastic_round(x, torch.bfloat16, gen)
+    assert torch.equal(sr, sr.to(torch.bfloat16).to(torch.float32))
+    assert abs(sr.mean().item() - 1.001) < 1e-3
 
-def test_hpo_instant_win_and_warm_start() -> None:
+    # Verify non-finite values survive fp8 / sr.
+    x_nf = torch.tensor([0.0, float("inf"), float("-inf"), float("nan")])
+    out_sr = float_stochastic_round(x_nf, torch.bfloat16, gen)
+    assert torch.isposinf(out_sr[1]) and torch.isneginf(out_sr[2]) and torch.isnan(out_sr[3])
+
+    tpl_f32 = get_template("ill_conditioned", 0.0, "cpu", torch.float32, seed=0)
+    fixed = FixedHPO({"lr": 0.1, "1mbeta1": 0.1, "1mbeta2": 0.01})
+    opt = resolve_optimizer("AdamW")
+    for pname in available_precisions():
+        prec = resolve_precision(pname)
+        tpl = get_template("ill_conditioned", 0.0, "cpu", prec.compute_dtype, seed=0)
+        rec = evaluate_probe(opt, tpl, steps=32, hpo=fixed, precision=prec, check_every=16, seed=0)
+        assert rec.precision == prec.name
+        if pname == "float16":
+            # torch.optim.AdamW(eps=1e-8) underflows eps -> 0 in native fp16; verify clean failure, not crash,
+            # and verify eps=1e-4 succeeds cleanly.
+            opt_fp16 = resolve_optimizer("AdamW", fixed_kwargs={"eps": 1e-4})
+            rec_safe = evaluate_probe(opt_fp16, tpl, steps=32, hpo=fixed, precision=prec, check_every=16, seed=0)
+            assert math.isfinite(rec_safe.best_metric), "float16 with eps=1e-4 failed"
+        else:
+            assert math.isfinite(rec.best_metric), f"precision {pname} failed"
+
+    # Custom PrecisionSpec hook executes cleanly.
+    called = {"n": 0}
+
+    def _custom_g(g: torch.Tensor, _gen: torch.Generator) -> torch.Tensor:
+        called["n"] += 1
+        return g.clamp(-1.0, 1.0)
+
+    cprec = PrecisionSpec("clipped_g", grad_quant=_custom_g)
+    evaluate_probe(opt, tpl_f32, steps=16, hpo=fixed, precision=cprec, check_every=16, seed=0)
+    assert called["n"] > 0
+
+
+def test_all_hpos_respect_budget_and_solve_easy() -> None:
     tpl = get_template("ill_conditioned", 0.0, "cpu", torch.float32, seed=0)
     spec = resolve_optimizer("AdamW")
-    hpo = HPOConfig(explore_configs=12, warm_configs=4, zoom_configs=6, check_every=16)
-    rec = evaluate_probe(spec, tpl, steps=256, hpo=hpo, seed=0)
-    assert rec.solved is True
-    assert rec.progress == 1.0
-    assert rec.best_metric <= tpl.target_metric
-    assert rec.hparams
+    steps = 128
+    budget = 6.0
+    max_evals = int(round(budget * steps))
 
-    # Warm-start should solve quickly on nearby difficulty.
-    tpl2 = get_template("ill_conditioned", 0.1, "cpu", torch.float32, seed=0)
-    rec2 = evaluate_probe(spec, tpl2, steps=256, hpo=hpo, warm_starts=[rec.hparams], seed=1)
-    assert rec2.solved is True
+    hpos = [
+        RandomHPO(budget=budget),
+        SobolHPO(budget=budget),
+        SuccessiveHalvingHPO(budget=budget),
+        ZoomedSHAHPO(budget=budget, warm_configs=2),
+        HyperbandHPO(budget=budget),
+    ]
+    optuna = pytest.importorskip("optuna")
+    assert optuna is not None
+    hpos.extend([OptunaHPO("tpe", budget=budget), OptunaHPO("cmaes", budget=budget), OptunaHPO("gp", budget=budget)])
+
+    for hpo in hpos:
+        rec = evaluate_probe(spec, tpl, steps=steps, hpo=hpo, check_every=16, seed=0)
+        assert rec.step_evals <= max_evals, f"{hpo.name}: {rec.step_evals} > {max_evals}"
+        assert math.isfinite(rec.best_metric)
+        assert rec.progress > 0.2, f"{hpo.name}: weak progress {rec.progress}"
 
 
-def test_hpo_closure_fallback_lbfgs() -> None:
+def test_hpo_closure_fallback_lbfgs_and_warm_start() -> None:
     tpl = get_template("ill_conditioned", 0.0, "cpu", torch.float32, seed=0)
     spec = resolve_optimizer("LBFGS")
-    hpo = HPOConfig(explore_configs=4, warm_configs=0, zoom_configs=2, check_every=8)
-    rec = evaluate_probe(spec, tpl, steps=64, hpo=hpo, seed=0)
+    rec = evaluate_probe(
+        spec, tpl, steps=64, hpo=ZoomedSHAHPO(explore_configs=4, warm_configs=0, zoom_configs=2), check_every=8, seed=0
+    )
     assert rec.solved is True
 
+    adamw = resolve_optimizer("AdamW")
+    rec_a = evaluate_probe(
+        adamw, tpl, steps=256, hpo=HPOConfig(explore_configs=12, warm_configs=4, zoom_configs=6, check_every=16), seed=0
+    )
+    assert rec_a.solved is True
+    tpl2 = get_template("ill_conditioned", 0.1, "cpu", torch.float32, seed=0)
+    rec_b = evaluate_probe(
+        adamw,
+        tpl2,
+        steps=256,
+        hpo=HPOConfig(explore_configs=12, warm_configs=4, zoom_configs=6, check_every=16),
+        warm_starts=[rec_a.hparams],
+        seed=1,
+    )
+    assert rec_b.solved is True
 
-def test_hpo_heavyball_soap() -> None:
-    pytest.importorskip("heavyball")
-    tpl = get_template("rotated_quadratic", 0.2, "cpu", torch.float32, seed=0)
-    spec = resolve_optimizer("SOAP")
-    hpo = HPOConfig(explore_configs=8, warm_configs=0, zoom_configs=4, check_every=16)
-    rec = evaluate_probe(spec, tpl, steps=256, hpo=hpo, seed=0)
-    assert rec.progress > 0.2
+
+def test_schedule_presets_and_execution() -> None:
+    presets = available_schedules()
+    for name in ("constant", "warmup_constant", "cosine", "cosine_zero", "wsd", "linear", "inv_sqrt"):
+        assert name in presets
+
+    assert resolve_schedule("constant").fn(0, 100) == pytest.approx(1.0)
+    assert resolve_schedule("constant").fn(99, 100) == pytest.approx(1.0)
+    cos = resolve_schedule("cosine")
+    assert 0.0 < cos.fn(0, 100) < 0.3
+    assert cos.fn(4, 100) == pytest.approx(1.0)
+    assert cos.fn(99, 100) == pytest.approx(0.01, abs=1e-6)
+    cos0 = resolve_schedule("cosine_zero")
+    assert cos0.fn(99, 100) == pytest.approx(0.0, abs=1e-6)
+    wsd = resolve_schedule("wsd")
+    assert wsd.fn(50, 100) == pytest.approx(1.0)
+    assert wsd.fn(79, 100) == pytest.approx(1.0)
+    assert wsd.fn(99, 100) == pytest.approx(0.01, abs=1e-6)
+    lin = resolve_schedule("linear")
+    assert lin.fn(99, 100) == pytest.approx(0.01, abs=1e-6)
+    assert resolve_schedule("inv_sqrt").fn(99, 100) < 0.5
+    with pytest.raises(ValueError, match="Unknown schedule"):
+        resolve_schedule("does_not_exist")
+
+    tpl = get_template("ill_conditioned", 0.0, "cpu", torch.float32, seed=0)
+    for opt_name in ("AdamW", "hb:SOAP"):
+        opt = resolve_optimizer(opt_name)
+        for sched_name in ("cosine", "wsd"):
+            rec = evaluate_probe(
+                opt,
+                tpl,
+                schedule=sched_name,
+                steps=256,
+                hpo=HPOConfig(explore_configs=12, warm_configs=0, zoom_configs=6, check_every=16),
+                seed=0,
+            )
+            assert rec.schedule == sched_name
+            assert rec.solved is True

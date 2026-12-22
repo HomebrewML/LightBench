@@ -1,4 +1,4 @@
-"""Non-convex geometry tasks: curved valleys, flat plateaus, saddles, and multimodality."""
+"""Non-convex geometry tasks: curved valley, matrix congruence, strict saddle."""
 
 from __future__ import annotations
 
@@ -42,74 +42,42 @@ class Rosenbrock(Task):
 
 
 @register
-class Spiral(Task):
+class MatrixCongruence(Task):
     meta = TaskMeta(
-        name="spiral",
+        name="matrix_congruence",
         family="geometry",
-        summary="Eight parallel 2D spiral valleys requiring persistent curvature-following updates.",
-        tags=frozenset({"non_convex", "deterministic", "vector", "valley"}),
+        summary="Non-convex quartic congruence 0.5||W^T A W - I||_F^2 tracking moving curvature.",
+        tags=frozenset({"non_convex", "deterministic", "matrix", "second_order"}),
         default_steps=1536,
-        cost_hint=0.7,
+        cost_hint=1.0,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"α={10.0 ** (1.0 + 3.0 * d):.1e},turns={0.75 + 2.25 * d:.1f}"
+        return f"κ={10.0 ** (1.0 + 4.0 * d):.1e}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
-        self.a, self.c = 0.5, 0.25
-        self.alpha = 10.0 ** (1.0 + 3.0 * difficulty)
-        turns = 0.75 + 2.25 * difficulty
-        angles = 2.0 * math.pi * turns + 0.15 * torch.randn(
-            8, generator=make_cpu_generator(seed, salt=10), dtype=torch.float64
-        )
-        radii = self.a + self.c * angles
-        xy0 = torch.stack([radii * torch.cos(angles), radii * torch.sin(angles)], dim=-1)
-        super().__init__(difficulty, device, dtype, seed, (xy0,), target_metric=0.05)
+        dim = 16
+        self.kappa = 10.0 ** (1.0 + 4.0 * difficulty)
+        self.norm_scale = math.sqrt(1.0 + self.kappa)
+        gen = make_cpu_generator(seed, salt=12)
+        q, _ = torch.linalg.qr(torch.randn(dim, dim, generator=gen, dtype=torch.float64))
+        half_exp = 0.5 * math.log10(self.kappa)
+        eigs = torch.logspace(-half_exp, half_exp, dim, dtype=torch.float64)
+        self.a_mat = (q.T @ torch.diag(eigs) @ q).to(device=device, dtype=dtype)
+        self.eye = torch.eye(dim, device=device, dtype=dtype)
+        w0 = torch.eye(dim, dtype=torch.float64)
+        super().__init__(difficulty, device, dtype, seed, (w0,), target_metric=2e-2)
+
+    def _residual(self, w: Tensor) -> Tensor:
+        return torch.matmul(torch.matmul(w.transpose(-1, -2), self.a_mat), w) - self.eye.unsqueeze(0)
 
     def loss_batch(self, stacked: tuple[Tensor, ...], batch: object, step: int, state: TaskState) -> Tensor:
-        xy = stacked[0]
-        x, y = xy[..., 0], xy[..., 1]
-        r, theta = torch.hypot(x, y), torch.atan2(y, x)
-        spacing = 2.0 * math.pi * self.c
-        theta_u = theta + 2.0 * math.pi * torch.round((r - self.a - self.c * theta) / spacing)
-        return (self.alpha * (r - (self.a + self.c * theta_u)).square() + theta_u.square()).mean(dim=-1) / (
-            1.0 + self.alpha
-        )
+        res = self._residual(stacked[0]) / self.norm_scale
+        return 0.5 * res.square().mean(dim=(-1, -2))
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
-        xy = stacked[0]
-        return torch.hypot(xy[..., 0] - self.a, xy[..., 1]).mean(dim=-1)
-
-
-@register
-class Plateau(Task):
-    meta = TaskMeta(
-        name="plateau",
-        family="geometry",
-        summary="Exponentially flat sigmoid plateau outside the unit sphere with tiny initial gradients.",
-        tags=frozenset({"non_convex", "deterministic", "vector", "flat"}),
-        default_steps=1536,
-        cost_hint=0.6,
-        stagnation_pruning=False,
-    )
-
-    @classmethod
-    def describe_difficulty(cls, d: float) -> str:
-        return f"s={1.0 + 17.0 * d:.1f}"
-
-    def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
-        self.s = 1.0 + 17.0 * difficulty
-        super().__init__(
-            difficulty, device, dtype, seed, (torch.full((16,), 1.5 / 4.0, dtype=torch.float64),), target_metric=0.05
-        )
-
-    def loss_batch(self, stacked: tuple[Tensor, ...], batch: object, step: int, state: TaskState) -> Tensor:
-        r2 = stacked[0].square().sum(dim=-1)
-        return torch.sigmoid(self.s * (r2 - 1.0)) - 1.0 / (1.0 + math.exp(self.s))
-
-    def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
-        return stacked[0].square().sum(dim=-1).sqrt()
+        return self._residual(stacked[0]).square().mean(dim=(-1, -2)).sqrt()
 
 
 @register
@@ -117,58 +85,40 @@ class Saddle(Task):
     meta = TaskMeta(
         name="saddle",
         family="geometry",
-        summary="Strict saddle with strong positive curvature and weakly negative escape directions.",
-        tags=frozenset({"non_convex", "deterministic", "vector", "saddle"}),
-        default_steps=1536,
-        cost_hint=0.6,
+        summary="Rotated 16x16 matrix strict saddle coupling ill-conditioned positive curvature and weak escape directions.",
+        tags=frozenset({"non_convex", "deterministic", "matrix", "saddle"}),
+        default_steps=768,
+        cost_hint=0.7,
         stagnation_pruning=False,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"α={10.0 ** (-0.5 - 3.0 * d):.1e}"
+        return f"α={10.0 ** (-0.5 - 3.0 * d):.1e},κ=1e{1.0 + 4.0 * d:.1f}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
         self.alpha = 10.0 ** (-0.5 - 3.0 * difficulty)
-        eps = 10.0 ** (-1.0 - 3.0 * difficulty)
         gen = make_cpu_generator(seed, salt=11)
-        u0 = torch.randn(16, generator=gen, dtype=torch.float64)
-        v0 = eps * torch.where(torch.randn(16, generator=gen) >= 0, 1.0, -1.0).to(torch.float64)
-        super().__init__(difficulty, device, dtype, seed, (torch.cat([u0, v0]),), target_metric=0.05)
-
-    def loss_batch(self, stacked: tuple[Tensor, ...], batch: object, step: int, state: TaskState) -> Tensor:
-        u, v = stacked[0].split(16, dim=-1)
-        return u.square().mean(dim=-1) + self.alpha * (v.square() - 1.0).square().mean(dim=-1)
-
-    def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
-        u, v = stacked[0].split(16, dim=-1)
-        return (u.square().mean(dim=-1) + (v.abs() - 1.0).square().mean(dim=-1)).sqrt()
-
-
-@register
-class Rastrigin(Task):
-    meta = TaskMeta(
-        name="rastrigin",
-        family="geometry",
-        summary="Asymmetric 16D Rastrigin landscape with tunable periodic local minima barriers.",
-        tags=frozenset({"non_convex", "deterministic", "vector", "multimodal"}),
-        default_steps=1536,
-        cost_hint=0.6,
-    )
-
-    @classmethod
-    def describe_difficulty(cls, d: float) -> str:
-        return f"A={0.1 + 14.9 * d:.1f}"
-
-    def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
-        self.amp = 0.1 + 14.9 * difficulty
-        super().__init__(
-            difficulty, device, dtype, seed, (torch.linspace(-3.2, 2.8, 16, dtype=torch.float64),), target_metric=0.15
+        ql, _ = torch.linalg.qr(torch.randn(16, 16, generator=gen, dtype=torch.float64))
+        qr, _ = torch.linalg.qr(torch.randn(16, 16, generator=gen, dtype=torch.float64))
+        self.ql = ql.to(device=device, dtype=dtype)
+        self.qr = qr.to(device=device, dtype=dtype)
+        self.c_u = (
+            (10.0 ** torch.linspace(0.0, -(1.0 + 4.0 * difficulty), 8 * 16, dtype=torch.float64))
+            .view(8, 16)
+            .to(device=device, dtype=dtype)
         )
+        u0 = torch.randn(8, 16, generator=gen, dtype=torch.float64)
+        v0 = 1e-2 * torch.where(torch.randn(8, 16, generator=gen) >= 0, 1.0, -1.0).to(torch.float64)
+        w0 = ql @ torch.cat([u0, v0], dim=0) @ qr.T
+        super().__init__(difficulty, device, dtype, seed, (w0,), target_metric=0.05)
 
     def loss_batch(self, stacked: tuple[Tensor, ...], batch: object, step: int, state: TaskState) -> Tensor:
-        x = stacked[0]
-        return (x.square() + self.amp * (1.0 - torch.cos(2.0 * math.pi * x))).mean(dim=-1)
+        z = torch.einsum("ij,bjk,kl->bil", self.ql.T, stacked[0], self.qr)
+        u, v = z[:, :8, :], z[:, 8:, :]
+        return (u.square() * self.c_u).mean(dim=(-1, -2)) + self.alpha * (v.square() - 1.0).square().mean(dim=(-1, -2))
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
-        return stacked[0].square().mean(dim=-1).sqrt()
+        z = torch.einsum("ij,bjk,kl->bil", self.ql.T, stacked[0], self.qr)
+        u, v = z[:, :8, :], z[:, 8:, :]
+        return (u.square().mean(dim=(-1, -2)) + (v.abs() - 1.0).square().mean(dim=(-1, -2))).sqrt()

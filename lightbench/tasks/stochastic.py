@@ -12,35 +12,45 @@ from lightbench.types import TaskMeta
 
 
 def _rms(x: Tensor) -> Tensor:
-    return x.square().mean(dim=-1).sqrt()
+    return x.flatten(1).square().mean(dim=-1).sqrt()
 
 
 @register
-class GaussianNoise(Task):
+class NoisyQuadratic(Task):
     meta = TaskMeta(
-        name="gaussian_noise",
+        name="noisy_quadratic",
         family="stochastic",
-        summary="Quadratic objective with additive i.i.d. Gaussian gradient noise; noiseless RMS score.",
-        tags=frozenset({"convex", "stochastic", "vector"}),
+        summary="Rotated 16x16 quadratic (κ=10) with additive i.i.d. Gaussian gradient noise.",
+        tags=frozenset({"convex", "stochastic", "matrix"}),
         default_steps=1536,
         cost_hint=0.7,
+        stochastic=True,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"σ={10.0 ** (-1.5 + 2.5 * d):.2g}"
+        return f"σ={10.0 ** (-2.2 + 2.0 * d):.2g}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
-        self.sigma = 10.0 ** (-1.5 + 2.5 * difficulty)
-        x0 = torch.randn(512, generator=make_cpu_generator(seed, salt=20), dtype=torch.float64)
-        super().__init__(difficulty, device, dtype, seed, (x0,), target_metric=0.05)
+        self.dim = 16
+        self.sigma = 10.0 ** (-2.2 + 2.0 * difficulty)
+        gen = make_cpu_generator(seed, salt=20)
+        q, _ = torch.linalg.qr(torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64))
+        eigs = torch.logspace(0.0, -1.0, self.dim, dtype=torch.float64)
+        self.a_mat = (q @ torch.diag(eigs) @ q.T).to(device=device, dtype=dtype)
+        w0 = torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64)
+        super().__init__(difficulty, device, dtype, seed, (w0,), target_metric=0.05)
 
     def sample_batch(self, step: int, gen: torch.Generator) -> Tensor:
-        return torch.randn(512, generator=gen, dtype=torch.float32).to(device=self.device, dtype=self.dtype)
+        return torch.randn((self.dim, self.dim), generator=gen, dtype=torch.float32).to(
+            device=self.device, dtype=self.dtype
+        )
 
     def loss_batch(self, stacked: tuple[Tensor, ...], batch: Tensor, step: int, state: TaskState) -> Tensor:
-        x = stacked[0]
-        return x.square().mean(dim=-1) + 2.0 * (x * (self.sigma * batch)).mean(dim=-1)
+        w = stacked[0]
+        return torch.matmul(self.a_mat, w).square().mean(dim=(-1, -2)) + 2.0 * (
+            w * (self.sigma * batch.unsqueeze(0))
+        ).mean(dim=(-1, -2))
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
         return _rms(stacked[0])
@@ -51,29 +61,45 @@ class HeavyTailNoise(Task):
     meta = TaskMeta(
         name="heavy_tail_noise",
         family="stochastic",
-        summary="Quadratic objective with heavy-tailed Cauchy gradient noise testing outlier resilience.",
-        tags=frozenset({"convex", "stochastic", "vector", "outliers"}),
+        summary="Rotated 16x16 matrix quadratic (κ=10) with Student-t heavy-tailed noise (ν=8 down to 1 Cauchy).",
+        tags=frozenset({"convex", "stochastic", "matrix", "outliers"}),
         default_steps=1536,
         cost_hint=0.7,
+        stochastic=True,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"σ={10.0 ** (-2.5 + 2.5 * d):.2g}"
+        return f"ν={8.0 ** (1.0 - d):.2f},σ={0.01 * (10.0 ** (1.2 * d)):.2g}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
-        self.sigma = 10.0 ** (-2.5 + 2.5 * difficulty)
-        self.clamp = 200.0 if dtype == torch.float16 else 1e4
-        x0 = torch.randn(512, generator=make_cpu_generator(seed, salt=21), dtype=torch.float64)
-        super().__init__(difficulty, device, dtype, seed, (x0,), target_metric=0.05)
+        self.dim = 16
+        self.df = 8.0 ** (1.0 - difficulty)
+        self.sigma = 0.01 * (10.0 ** (1.2 * difficulty))
+        self.clamp = 200.0
+        gen = make_cpu_generator(seed, salt=21)
+        q, _ = torch.linalg.qr(torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64))
+        eigs = torch.logspace(0.0, -0.5, self.dim, dtype=torch.float64)
+        self.a_mat = (q @ torch.diag(eigs) @ q.T).to(device=device, dtype=dtype)
+        w0 = torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64)
+        super().__init__(difficulty, device, dtype, seed, (w0,), target_metric=0.05)
 
     def sample_batch(self, step: int, gen: torch.Generator) -> Tensor:
-        u = torch.rand(512, generator=gen, dtype=torch.float32).clamp(1e-5, 1.0 - 1e-5)
-        return torch.tan(math.pi * (u - 0.5)).clamp(-self.clamp, self.clamp).to(device=self.device, dtype=self.dtype)
+        z = torch.randn((self.dim, self.dim), generator=gen, dtype=torch.float32)
+        df_lo = max(1, int(math.floor(self.df)))
+        df_hi = df_lo + 1
+        frac = self.df - float(df_lo)
+        chi_draws = torch.randn((df_hi, self.dim, self.dim), generator=gen, dtype=torch.float32).square()
+        chi_lo = chi_draws[:df_lo].sum(dim=0) / float(df_lo)
+        chi_hi = chi_draws.sum(dim=0) / float(df_hi)
+        denom = ((1.0 - frac) * chi_lo + frac * chi_hi).clamp_min(1e-6).sqrt()
+        return (z / denom).clamp(-self.clamp, self.clamp).to(device=self.device, dtype=self.dtype)
 
     def loss_batch(self, stacked: tuple[Tensor, ...], batch: Tensor, step: int, state: TaskState) -> Tensor:
-        x = stacked[0]
-        return x.square().mean(dim=-1) + 2.0 * (x * (self.sigma * batch)).mean(dim=-1)
+        w = stacked[0]
+        return torch.matmul(self.a_mat, w).square().mean(dim=(-1, -2)) + 2.0 * (
+            w * (self.sigma * batch.unsqueeze(0))
+        ).mean(dim=(-1, -2))
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
         return _rms(stacked[0])
@@ -84,10 +110,11 @@ class GradientSpikes(Task):
     meta = TaskMeta(
         name="gradient_spikes",
         family="stochastic",
-        summary="Quadratic with rare 2% multiplicative curvature spikes up to 3162x.",
-        tags=frozenset({"convex", "stochastic", "vector", "outliers"}),
+        summary="16x16 matrix quadratic with rare 2% multiplicative curvature spikes up to 3162x.",
+        tags=frozenset({"convex", "stochastic", "matrix", "outliers"}),
         default_steps=1536,
         cost_hint=0.7,
+        stochastic=True,
     )
 
     @classmethod
@@ -95,17 +122,18 @@ class GradientSpikes(Task):
         return f"spike={10.0 ** (0.5 + 3.0 * d):.1e}x"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
+        self.dim = 16
         self.spike = 10.0 ** (0.5 + 3.0 * difficulty)
         self.prob = 0.02
-        x0 = torch.randn(256, generator=make_cpu_generator(seed, salt=22), dtype=torch.float64)
-        super().__init__(difficulty, device, dtype, seed, (x0,), target_metric=1e-2)
+        w0 = torch.randn(self.dim, self.dim, generator=make_cpu_generator(seed, salt=22), dtype=torch.float64)
+        super().__init__(difficulty, device, dtype, seed, (w0,), target_metric=1e-2)
 
     def sample_batch(self, step: int, gen: torch.Generator) -> Tensor:
-        mask = (torch.rand(256, generator=gen) < self.prob).to(torch.float32)
+        mask = (torch.rand((self.dim, self.dim), generator=gen) < self.prob).to(torch.float32)
         return (1.0 + (self.spike - 1.0) * mask).to(device=self.device, dtype=self.dtype)
 
     def loss_batch(self, stacked: tuple[Tensor, ...], batch: Tensor, step: int, state: TaskState) -> Tensor:
-        return (stacked[0].square() * batch).mean(dim=-1)
+        return (stacked[0].square() * batch.unsqueeze(0)).mean(dim=(-1, -2))
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
         return _rms(stacked[0])
@@ -116,10 +144,11 @@ class CorrelatedNoise(Task):
     meta = TaskMeta(
         name="correlated_noise",
         family="stochastic",
-        summary="Quadratic with stationary AR(1) temporally correlated noise of correlation time τ.",
-        tags=frozenset({"convex", "stochastic", "vector"}),
+        summary="16x16 matrix quadratic with stationary AR(1) temporally correlated noise of correlation time τ.",
+        tags=frozenset({"convex", "stochastic", "matrix"}),
         default_steps=1536,
         cost_hint=0.7,
+        stochastic=True,
     )
 
     @classmethod
@@ -127,25 +156,32 @@ class CorrelatedNoise(Task):
         return f"τ={2.0 ** (6.0 * d):.1f}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
+        self.dim = 16
         self.tau = 2.0 ** (6.0 * difficulty)
         self.rho = 1.0 - 1.0 / self.tau
         self.scale_new = math.sqrt(max(0.0, 1.0 - self.rho * self.rho))
-        self.sigma = 0.35
-        x0 = torch.randn(512, generator=make_cpu_generator(seed, salt=23), dtype=torch.float64)
-        super().__init__(difficulty, device, dtype, seed, (x0,), target_metric=0.05)
+        self.sigma = 0.20
+        w0 = torch.randn(self.dim, self.dim, generator=make_cpu_generator(seed, salt=23), dtype=torch.float64)
+        super().__init__(difficulty, device, dtype, seed, (w0,), target_metric=0.05)
 
     def new_state(self, n: int, steps: int | None = None) -> TaskState:
-        return TaskState(shared={"xi": torch.zeros(512, device=self.device, dtype=self.dtype), "last_step": -1})
+        return TaskState(
+            shared={"xi": torch.zeros(self.dim, self.dim, device=self.device, dtype=self.dtype), "last_step": -1}
+        )
 
     def sample_batch(self, step: int, gen: torch.Generator) -> Tensor:
-        return torch.randn(512, generator=gen, dtype=torch.float32).to(device=self.device, dtype=self.dtype)
+        return torch.randn((self.dim, self.dim), generator=gen, dtype=torch.float32).to(
+            device=self.device, dtype=self.dtype
+        )
 
     def loss_batch(self, stacked: tuple[Tensor, ...], batch: Tensor, step: int, state: TaskState) -> Tensor:
         if state.shared["last_step"] != step:
             state.shared["xi"] = self.rho * state.shared["xi"] + self.scale_new * batch
             state.shared["last_step"] = step
-        x = stacked[0]
-        return x.square().mean(dim=-1) + 2.0 * (x * (self.sigma * state.shared["xi"])).mean(dim=-1)
+        w = stacked[0]
+        return w.square().mean(dim=(-1, -2)) + 2.0 * (w * (self.sigma * state.shared["xi"].unsqueeze(0))).mean(
+            dim=(-1, -2)
+        )
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
         return _rms(stacked[0])

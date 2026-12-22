@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "lightbench"
 version = "2.0.0"
-description = "Principled, fast capability benchmark suite for PyTorch optimizers"
+description = "Principled, general capability benchmark suite for PyTorch optimizers, HPO, precision, and quantization"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "BSD-3-Clause"
@@ -16,13 +16,14 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "torch>=2.2,<3.0",
+    "torch>=2.2",
     "numpy>=1.26",
     "typer>=0.12",
 ]
 
 [project.optional-dependencies]
-heavyball = ["heavyball>=2.0"]
+heavyball = ["heavyball>=4.0"]
+optuna = ["optuna>=4.0", "cmaes>=0.12"]
 dev = [
     "pytest>=8.0",
     "ruff>=0.6",

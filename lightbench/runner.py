@@ -1,11 +1,15 @@
-"""Global-efficiency racing runner with interval bisection and dominance pruning."""
+"""Global-efficiency racing runner, Candidate grid builder, caching, transfer, and parallelism."""
 
 from __future__ import annotations
 
+import itertools
 import json
+import multiprocessing as mp
+import statistics
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,12 +17,14 @@ from typing import Any
 
 import torch
 
-from lightbench.hpo import HPOConfig, evaluate_probe
-from lightbench.optim import OptimizerSpec, resolve_optimizer
+from lightbench.hpo import HPO, HPOConfig, TransferHPO, evaluate_probe, resolve_hpo
+from lightbench.optim import OptimizerSpec, normalize_storage, resolve_optimizer
+from lightbench.precision import PrecisionSpec, resolve_precision
+from lightbench.schedule import ScheduleSpec, resolve_schedule
 from lightbench.scoring import BenchmarkResult, cell_bracket
 from lightbench.task import Task, TaskSuite, get_template
 from lightbench.task import suite as default_suite
-from lightbench.types import CellKey, ProbeRecord, dtype_name, resolve_dtype
+from lightbench.types import Candidate, CellKey, ProbeRecord
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,12 +35,14 @@ class RunConfig:
     top_k: int = 1
     tol: float = 0.05
     max_eval_width: float = 0.04  # on 0..1 scale (4.0 points on 0..100)
+    max_cell_probes: int = 12
     weight_by: str = "family"
     agg: str = "mean"
     p: float = 0.5
     seeds: int = 1
     step_scale: float = 1.0
     weight_decay: float = 0.0
+    workers: int = 1
     max_probes: int | None = None
     timeout_seconds: float | None = None
     hpo: HPOConfig = field(default_factory=HPOConfig)
@@ -42,32 +50,124 @@ class RunConfig:
     verbose: bool = True
 
 
-def next_difficulty(lo: float, hi: float, last_probe: ProbeRecord | None) -> float:
-    """Choose the next continuous difficulty in ``[lo, hi]`` with boundary shortcuts."""
+def grid(
+    optimizers: Sequence[str | type[torch.optim.Optimizer] | Callable[..., torch.optim.Optimizer] | OptimizerSpec],
+    *,
+    hpos: Sequence[str | HPO | HPOConfig] = ("zoom_sha",),
+    precisions: Sequence[str | torch.dtype | PrecisionSpec] = ("float32",),
+    storages: Sequence[str] = ("float32",),
+    schedules: Sequence[str | ScheduleSpec] = ("constant",),
+    weight_decay: float = 0.0,
+    hpo_cfg: HPOConfig | None = None,
+    budget: float | None = None,
+    extra_axes: dict[str, str] | None = None,
+) -> list[Candidate]:
+    """Expand a Cartesian product of optimizers, HPOs, precisions, storages, and schedules into ``Candidate`` objects."""
+    hpo_objs = [resolve_hpo(h, budget=budget, hpo_cfg=hpo_cfg) for h in hpos]
+    prec_objs = [resolve_precision(p) for p in precisions]
+    norm_storages = [normalize_storage(s) for s in storages]
+    sched_objs = [resolve_schedule(s) for s in schedules]
+
+    vary_hpo = len(hpo_objs) > 1 or any(h.name != "zoom_sha" for h in hpo_objs)
+    vary_prec = len(prec_objs) > 1 or any(p.name != "float32" for p in prec_objs)
+    vary_storage = len(norm_storages) > 1 or any(s != "float32" for s in norm_storages)
+    vary_sched = len(sched_objs) > 1 or any(s.name != "constant" for s in sched_objs)
+
+    def _format_name(
+        opt_name: str, hpo_name: str, prec_name: str, stor_name: str, sched_name: str, force_all: bool = False
+    ) -> str:
+        label = opt_name
+        tags: list[str] = []
+        if force_all or vary_prec:
+            tags.append(prec_name)
+        if force_all or vary_storage:
+            tags.append(f"s:{stor_name}" if (force_all or vary_prec) else stor_name)
+        if tags:
+            label = f"{label}[{','.join(tags)}]"
+        if force_all or vary_sched:
+            label = f"{label}@{sched_name}"
+        if force_all or vary_hpo:
+            label = f"{label}/{hpo_name}"
+        return label
+
+    raw_items: list[tuple[OptimizerSpec, HPO, PrecisionSpec, str, ScheduleSpec, str]] = []
+    seen_names: set[str] = set()
+    collisions = False
+    for opt_in, hpo_obj, prec_obj, stor, sched_obj in itertools.product(
+        optimizers, hpo_objs, prec_objs, norm_storages, sched_objs
+    ):
+        opt_spec = resolve_optimizer(opt_in, weight_decay=weight_decay, storage=stor)
+        name = _format_name(opt_spec.name, hpo_obj.name, prec_obj.name, stor, sched_obj.name)
+        if name in seen_names:
+            collisions = True
+        seen_names.add(name)
+        raw_items.append((opt_spec, hpo_obj, prec_obj, stor, sched_obj, name))
+
+    out: list[Candidate] = []
+    for opt_spec, hpo_obj, prec_obj, stor, sched_obj, name in raw_items:
+        final_name = (
+            _format_name(opt_spec.name, hpo_obj.name, prec_obj.name, stor, sched_obj.name, force_all=True)
+            if collisions
+            else name
+        )
+        axes = {
+            "optimizer": opt_spec.name,
+            "hpo": hpo_obj.name,
+            "precision": prec_obj.name,
+            "storage": stor,
+            "schedule": sched_obj.name,
+            **(extra_axes or {}),
+        }
+        out.append(
+            Candidate(
+                name=final_name,
+                optimizer=opt_spec,
+                hpo=hpo_obj,
+                precision=prec_obj,
+                schedule=sched_obj,
+                axes=axes,
+            )
+        )
+    return out
+
+
+def next_difficulty(lo: float, hi: float, probes: Sequence[ProbeRecord]) -> float | None:
+    """Choose the next unseen continuous difficulty in ``[lo, hi]``, avoiding repeats on inversions."""
+    seen = {round(p.difficulty, 6) for p in probes}
+    last_probe = probes[-1] if probes else None
     if last_probe is None and lo <= 0.0 and hi >= 1.0:
         return 0.5
-    # Boundary shortcut: hopeless near 0 -> test exact floor 0.0 immediately.
-    if lo <= 0.0 and hi <= 0.25 and last_probe is not None and not last_probe.solved and last_probe.progress < 0.05:
+    if (
+        lo <= 0.0
+        and hi <= 0.25
+        and last_probe is not None
+        and not last_probe.solved
+        and last_probe.progress < 0.05
+        and 0.0 not in seen
+    ):
         return 0.0
-    # Boundary shortcut: effortlessly solved near 1 -> test exact ceiling 1.0 immediately.
     if (
         hi >= 1.0
         and lo >= 0.75
         and last_probe is not None
         and last_probe.solved
         and last_probe.steps_used <= 0.25 * max(last_probe.steps_budget, 1)
+        and 1.0 not in seen
     ):
         return 1.0
+    mid = round(0.5 * (lo + hi), 6)
+    if mid in seen:
+        return None
     return 0.5 * (lo + hi)
 
 
 def _cell_weights(expected_cells: Sequence[CellKey], task_map: dict[str, Task], weight_by: str) -> dict[CellKey, float]:
-    by_opt: dict[str, list[CellKey]] = defaultdict(list)
+    by_cand: dict[str, list[CellKey]] = defaultdict(list)
     for c in expected_cells:
-        by_opt[c[0]].append(c)
+        by_cand[c[0]].append(c)
 
     weights: dict[CellKey, float] = {}
-    for cells in by_opt.values():
+    for cells in by_cand.values():
         if weight_by == "task":
             w = 1.0 / len(cells)
             for c in cells:
@@ -84,47 +184,44 @@ def _cell_weights(expected_cells: Sequence[CellKey], task_map: dict[str, Task], 
 
 
 def _update_statuses(
-    opt_names: Sequence[str],
+    cand_names: Sequence[str],
     brackets_100: dict[str, tuple[float, float, float]],
     active_refinable: dict[str, bool],
     statuses: dict[str, str],
     cfg: RunConfig,
-) -> None:
+) -> bool:
     """Update settled / pruned statuses using exact deterministic evaluation intervals."""
+    before = dict(statuses)
     max_width_100 = cfg.max_eval_width * 100.0
-    for name in opt_names:
+    for name in cand_names:
         if statuses[name] != "active":
             continue
         lo, _mid, hi = brackets_100[name]
         if (hi - lo) <= max_width_100 or not active_refinable[name]:
             statuses[name] = "settled"
 
-    if cfg.mode == "full" or len(opt_names) < 2:
-        return
+    if cfg.mode != "full" and len(cand_names) >= 2:
+        lows = {n: brackets_100[n][0] for n in cand_names}
+        highs = {n: brackets_100[n][2] for n in cand_names}
+        if cfg.mode == "best":
+            k = max(1, min(cfg.top_k, len(cand_names)))
+            l_k = sorted(lows.values(), reverse=True)[k - 1]
+            for name in cand_names:
+                if statuses[name] == "active" and highs[name] < l_k:
+                    statuses[name] = "pruned_dominated"
+        elif cfg.mode == "rank":
+            l_max = max(lows.values())
+            for name in cand_names:
+                if statuses[name] != "active":
+                    continue
+                lo, hi = lows[name], highs[name]
+                disjoint = all(hi < lows[other] or lo > highs[other] for other in cand_names if other != name)
+                if disjoint and hi < l_max:
+                    statuses[name] = "pruned_separated"
+        else:
+            raise ValueError(f"Unknown mode='{cfg.mode}'. Expected 'rank', 'best', or 'full'.")
 
-    lows = {n: brackets_100[n][0] for n in opt_names}
-    highs = {n: brackets_100[n][2] for n in opt_names}
-
-    if cfg.mode == "best":
-        k = max(1, min(cfg.top_k, len(opt_names)))
-        l_k = sorted(lows.values(), reverse=True)[k - 1]
-        for name in opt_names:
-            if statuses[name] == "active" and highs[name] < l_k:
-                statuses[name] = "pruned_dominated"
-        return
-
-    if cfg.mode == "rank":
-        l_max = max(lows.values())
-        for name in opt_names:
-            if statuses[name] != "active":
-                continue
-            lo, hi = lows[name], highs[name]
-            disjoint_from_all = all(hi < lows[other] or lo > highs[other] for other in opt_names if other != name)
-            if disjoint_from_all and hi < l_max:
-                statuses[name] = "pruned_separated"
-        return
-
-    raise ValueError(f"Unknown mode='{cfg.mode}'. Expected 'rank', 'best', or 'full'.")
+    return statuses != before
 
 
 def _warm_anchors(probes: Sequence[ProbeRecord], target_d: float) -> list[dict[str, float]]:
@@ -147,7 +244,6 @@ def _resolve_device(device: str | torch.device) -> torch.device:
 
 @contextmanager
 def _cpu_single_thread(device: torch.device):
-    """Avoid OpenMP barrier overhead on small batched CPU tensors (up to 40x speedup)."""
     if device.type != "cpu":
         yield
         return
@@ -172,32 +268,100 @@ def _append_cache(path: Path, header: dict[str, Any], probe: ProbeRecord, wrote_
     return True
 
 
+def _append_status(path: Path, statuses: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"__lightbench_status__": dict(statuses)}) + "\n")
+
+
+def _worker_eval_probe(args: tuple[Any, ...]) -> ProbeRecord:
+    candidate, task_name, d_next, dev_str, compute_dtype, seed, steps, warm, weight_decay, check_every, probe_seed = (
+        args
+    )
+    dev = torch.device(dev_str)
+    with _cpu_single_thread(dev):
+        template = get_template(task_name, d_next, dev, compute_dtype, seed)
+        return evaluate_probe(
+            candidate,
+            template,
+            steps=steps,
+            warm_starts=warm,
+            weight_decay=weight_decay,
+            check_every=check_every,
+            seed=probe_seed,
+        )
+
+
+def _coerce_candidates(
+    items: Sequence[Any],
+    *,
+    hpos: Sequence[str | HPO | HPOConfig] | None,
+    precisions: Sequence[str | torch.dtype | PrecisionSpec] | None,
+    dtypes: Sequence[str | torch.dtype] | None,
+    storages: Sequence[str] | None,
+    schedules: Sequence[str | ScheduleSpec] | None,
+    cfg: RunConfig,
+) -> list[Candidate]:
+    if not items:
+        raise ValueError("At least one candidate or optimizer must be provided.")
+    if all(isinstance(x, Candidate) for x in items):
+        if any(v is not None for v in (hpos, precisions, dtypes, storages, schedules)):
+            raise ValueError(
+                "Do not pass hpos/precisions/dtypes/storages/schedules when providing explicit Candidate objects."
+            )
+        return list(items)
+    if any(isinstance(x, Candidate) for x in items):
+        raise TypeError("Cannot mix Candidate objects with raw optimizer specs in the same sequence.")
+
+    eff_precs = precisions if precisions is not None else (dtypes if dtypes is not None else ("float32",))
+    eff_hpos = hpos if hpos is not None else (cfg.hpo,)
+    eff_stor = storages if storages is not None else ("float32",)
+    eff_sched = schedules if schedules is not None else ("constant",)
+    return grid(
+        items,
+        hpos=eff_hpos,
+        precisions=eff_precs,
+        storages=eff_stor,
+        schedules=eff_sched,
+        weight_decay=cfg.weight_decay,
+        hpo_cfg=cfg.hpo,
+    )
+
+
 def run(
-    optimizers: Sequence[str | type[torch.optim.Optimizer] | Callable[..., torch.optim.Optimizer] | OptimizerSpec],
+    candidates: Sequence[
+        Candidate | str | type[torch.optim.Optimizer] | Callable[..., torch.optim.Optimizer] | OptimizerSpec
+    ],
     tasks: TaskSuite | Iterable[Task | str] | None = None,
     *,
-    dtypes: Sequence[str | torch.dtype] = ("float32",),
+    hpos: Sequence[str | HPO | HPOConfig] | None = None,
+    precisions: Sequence[str | torch.dtype | PrecisionSpec] | None = None,
+    dtypes: Sequence[str | torch.dtype] | None = None,
+    storages: Sequence[str] | None = None,
+    schedules: Sequence[str | ScheduleSpec] | None = None,
     device: str | torch.device = "auto",
     config: RunConfig | None = None,
     probe_fn: Callable[..., ProbeRecord] | None = None,
 ) -> BenchmarkResult:
-    """Run LightBench 2.0 with global interval racing, batching, caching, and pruning."""
+    """Run LightBench 2.0 with global interval racing, batching, caching, transfer, and parallelism."""
     cfg = config if config is not None else RunConfig()
     if cfg.mode not in ("rank", "best", "full"):
         raise ValueError(f"Unknown mode='{cfg.mode}'. Expected 'rank', 'best', or 'full'.")
 
     dev = _resolve_device(device)
-    resolved_dtypes = tuple(resolve_dtype(d) or torch.float32 for d in dtypes)
-    if not resolved_dtypes:
-        raise ValueError("At least one dtype must be provided.")
-
-    opt_specs = [resolve_optimizer(o, weight_decay=cfg.weight_decay) for o in optimizers]
-    if not opt_specs:
-        raise ValueError("At least one optimizer must be provided.")
-    opt_map = {s.name: s for s in opt_specs}
-    opt_names = [s.name for s in opt_specs]
-    if len(opt_map) != len(opt_specs):
-        raise ValueError(f"Duplicate optimizer names: {opt_names}")
+    cand_list = _coerce_candidates(
+        candidates,
+        hpos=hpos,
+        precisions=precisions,
+        dtypes=dtypes,
+        storages=storages,
+        schedules=schedules,
+        cfg=cfg,
+    )
+    cand_map = {c.name: c for c in cand_list}
+    cand_names = [c.name for c in cand_list]
+    if len(cand_map) != len(cand_list):
+        raise ValueError(f"Duplicate candidate names: {cand_names}")
 
     if tasks is None:
         task_suite = default_suite()
@@ -208,33 +372,39 @@ def run(
 
         task_suite = TaskSuite(get_task(t) if isinstance(t, str) else t for t in tasks)
 
-    # Filter each (task, dtype) pair by declared dtype support.
     task_map = {t.meta.name: t for t in task_suite.tasks}
     task_meta = {t.meta.name: t.meta.to_dict() for t in task_suite.tasks}
+    candidate_axes = {c.name: dict(c.axes) for c in cand_list}
+
     expected_cells: list[CellKey] = []
-    for opt_name in opt_names:
+    for c in cand_list:
+        req = c.precision.required_dtypes()
         for t in task_suite.tasks:
-            for dt in resolved_dtypes:
-                if dt in t.meta.supported_dtypes:
-                    for seed in range(cfg.seeds):
-                        expected_cells.append((opt_name, t.meta.name, dtype_name(dt), seed))
+            if req.issubset(t.meta.supported_dtypes):
+                for seed in range(cfg.seeds):
+                    expected_cells.append((c.name, t.meta.name, seed))
 
     if not expected_cells:
-        raise ValueError("No compatible (optimizer, task, dtype) cells to run.")
+        raise ValueError("No compatible (candidate, task) cells to run.")
 
     expected_set = set(expected_cells)
     probes: list[ProbeRecord] = []
     cell_probes: dict[CellKey, list[ProbeRecord]] = defaultdict(list)
-    statuses: dict[str, str] = {n: "active" for n in opt_names}
-    cost_est: dict[str, float] = {t.meta.name: float(t.meta.cost_hint) for t in task_suite.tasks}
+    statuses: dict[str, str] = {n: "active" for n in cand_names}
 
-    # Optional cache loading: reuse any matching probes from previous runs.
+    # Map TransferHPO sources so dependents wait until source has probed the matching (task, seed).
+    transfer_sources: dict[str, str] = {
+        c.name: c.hpo.source for c in cand_list if isinstance(c.hpo, TransferHPO) and c.hpo.source in cand_map
+    }
+    needed_by_transfer: set[str] = set(transfer_sources.values())
+
+    # Optional cache loading.
     cache_path = Path(cfg.cache_path) if cfg.cache_path is not None else None
     wrote_header = False
     if cache_path is not None and cache_path.exists():
         loaded = BenchmarkResult.load(cache_path)
         for p in loaded.probes:
-            key = (p.optimizer, p.task, p.dtype, p.seed)
+            key = (p.candidate, p.task, p.seed)
             if key in expected_set and abs(p.weight_decay - cfg.weight_decay) <= 1e-12:
                 probes.append(p)
                 cell_probes[key].append(p)
@@ -243,115 +413,227 @@ def run(
             print(f"[lightbench] Reused {len(probes)} cached probes from {cache_path}")
 
     cell_w = _cell_weights(expected_cells, task_map, cfg.weight_by)
-    by_opt_cells: dict[str, list[CellKey]] = defaultdict(list)
+    by_cand_cells: dict[str, list[CellKey]] = defaultdict(list)
     for c in expected_cells:
-        by_opt_cells[c[0]].append(c)
+        by_cand_cells[c[0]].append(c)
 
-    exec_probe = probe_fn if probe_fn is not None else evaluate_probe
+    cost_est: dict[str, float] = {t.meta.name: float(t.meta.cost_hint) for t in task_suite.tasks}
+    task_obs_count: dict[str, int] = defaultdict(int)
+    cost_ratios: list[float] = []
+
+    def _effective_cost(task_name: str) -> float:
+        if task_obs_count[task_name] > 0:
+            return max(cost_est[task_name], 1e-3)
+        scale = statistics.median(cost_ratios) if cost_ratios else 1.0
+        return max(float(task_map[task_name].meta.cost_hint) * scale, 1e-3)
+
     t_start = time.perf_counter()
     new_probes = 0
-
     header = {
-        "__lightbench__": "2.0",
+        "__lightbench__": "2.1",
         "expected_cells": [list(c) for c in expected_cells],
+        "candidate_axes": candidate_axes,
         "task_meta": task_meta,
         "statuses": statuses,
     }
 
-    with _cpu_single_thread(dev):
-        while True:
-            # Compute deterministic brackets quickly from current cell intervals.
-            brackets_cell: dict[CellKey, tuple[float, float]] = {
-                c: cell_bracket(cell_probes[c]) for c in expected_cells
-            }
-            result_view = BenchmarkResult(probes, expected_cells, task_meta, statuses)
-            brackets_100 = result_view.eval_brackets(weight_by=cfg.weight_by, agg=cfg.agg, p=cfg.p)
+    def _record_probe(rec: ProbeRecord) -> None:
+        nonlocal new_probes, wrote_header
+        probes.append(rec)
+        key = (rec.candidate, rec.task, rec.seed)
+        cell_probes[key].append(rec)
+        new_probes += 1
 
-            refinable: dict[str, list[CellKey]] = {}
-            active_refinable: dict[str, bool] = {}
-            for name in opt_names:
-                cells_o = [c for c in by_opt_cells[name] if (brackets_cell[c][1] - brackets_cell[c][0]) > cfg.tol]
-                refinable[name] = cells_o
-                active_refinable[name] = bool(cells_o)
+        obs = max(rec.wall_seconds, 1e-3)
+        cnt = task_obs_count[rec.task]
+        cost_est[rec.task] = obs if cnt == 0 else (0.7 * cost_est[rec.task] + 0.3 * obs)
+        task_obs_count[rec.task] = cnt + 1
+        hint = max(float(task_map[rec.task].meta.cost_hint), 1e-3)
+        cost_ratios.append(obs / hint)
 
-            _update_statuses(opt_names, brackets_100, active_refinable, statuses, cfg)
+        if cache_path is not None:
+            header["statuses"] = statuses
+            wrote_header = _append_cache(cache_path, header, rec, wrote_header)
 
-            active_opts = [n for n in opt_names if statuses[n] == "active" and refinable[n]]
-            if not active_opts:
-                break
-            if cfg.max_probes is not None and new_probes >= cfg.max_probes:
-                break
-            if cfg.timeout_seconds is not None and (time.perf_counter() - t_start) >= cfg.timeout_seconds:
-                break
-
-            # Compute urgency per active optimizer (LUCB overlap bonus).
-            lows = {n: brackets_100[n][0] for n in opt_names}
-            highs = {n: brackets_100[n][2] for n in opt_names}
-            leader = max(active_opts, key=lambda n: (highs[n], lows[n]))
-            overlap_count: dict[str, int] = {}
-            for n in active_opts:
-                ov = sum(
-                    1 for other in opt_names if other != n and not (highs[n] < lows[other] or lows[n] > highs[other])
-                )
-                overlap_count[n] = ov
-
-            # Pick highest-value cell per unit estimated wall-clock cost.
-            best_cell: CellKey | None = None
-            best_priority = -1.0
-            for n in active_opts:
-                urgency = 1.0 + float(overlap_count[n])
-                if n == leader or (n != leader and not (highs[n] < lows[leader] or lows[n] > highs[leader])):
-                    urgency += 2.0
-                for c in refinable[n]:
-                    lo, hi = brackets_cell[c]
-                    gain = cell_w[c] * (hi - lo) * 0.5
-                    priority = urgency * gain / max(cost_est[c[1]], 1e-3)
-                    if priority > best_priority:
-                        best_priority = priority
-                        best_cell = c
-
-            assert best_cell is not None
-            opt_name, task_name, dt_str, seed = best_cell
-            lo, hi = brackets_cell[best_cell]
-            plist = cell_probes[best_cell]
-            last_probe = plist[-1] if plist else None
-            d_next = next_difficulty(lo, hi, last_probe)
-            dt = resolve_dtype(dt_str) or torch.float32
-            task = task_map[task_name]
-            steps = max(cfg.hpo.check_every, round(task.meta.default_steps * cfg.step_scale))
-
-            template = get_template(task, d_next, dev, dt, seed)
-            warm = _warm_anchors(plist, d_next)
-            rec = exec_probe(
-                opt_map[opt_name],
-                template,
-                steps=steps,
-                hpo=cfg.hpo,
-                warm_starts=warm,
-                weight_decay=cfg.weight_decay,
-                seed=seed * 10_000 + len(plist) * 31,
+        if cfg.verbose:
+            mark = "✓" if rec.solved else "✗"
+            print(
+                f"[{new_probes:3d}] {rec.candidate} | {rec.task} d={rec.difficulty:.3f} "
+                f"({rec.difficulty_desc}) {mark} prog={rec.progress:.2f} evals={rec.step_evals} {rec.wall_seconds:.2f}s"
             )
 
-            probes.append(rec)
-            cell_probes[best_cell].append(rec)
-            new_probes += 1
-            # Update EMA wall-clock cost estimate for this task.
-            prev_cost = cost_est[task_name]
-            obs_cost = max(rec.wall_seconds, 1e-3)
-            cost_est[task_name] = 0.7 * prev_cost + 0.3 * obs_cost if len(probes) > 1 else obs_cost
+    def _warm_for_cell(cell: CellKey, d_next: float) -> list[dict[str, float]]:
+        cand_name, task_name, seed = cell
+        if cand_name in transfer_sources:
+            src_probes = cell_probes.get((transfer_sources[cand_name], task_name, seed), [])
+            return _warm_anchors(src_probes, d_next)
+        return _warm_anchors(cell_probes[cell], d_next)
 
-            if cache_path is not None:
-                header["statuses"] = statuses
-                wrote_header = _append_cache(cache_path, header, rec, wrote_header)
+    def _cell_ready(cell: CellKey) -> bool:
+        cand_name, task_name, seed = cell
+        if cand_name not in transfer_sources:
+            return True
+        src_key = (transfer_sources[cand_name], task_name, seed)
+        return bool(cell_probes.get(src_key))
 
-            if cfg.verbose:
-                mark = "✓" if rec.solved else "✗"
-                print(
-                    f"[{new_probes:3d}] {opt_name} | {task_name} ({dt_str}) d={rec.difficulty:.3f} "
-                    f"({rec.difficulty_desc}) {mark} prog={rec.progress:.2f} {rec.wall_seconds:.2f}s"
-                )
+    use_pool = cfg.workers > 1 and probe_fn is None and dev.type == "cpu"
+    executor: ProcessPoolExecutor | None = (
+        ProcessPoolExecutor(max_workers=cfg.workers, mp_context=mp.get_context("spawn")) if use_pool else None
+    )
+    in_flight: dict[Future[ProbeRecord], CellKey] = {}
+    in_flight_cells: set[CellKey] = set()
 
-    final_result = BenchmarkResult(probes, expected_cells, task_meta, statuses)
-    if cache_path is not None and not wrote_header:
-        final_result.save(cache_path)
+    def _harvest(done_futs: Iterable[Future[ProbeRecord]]) -> None:
+        for fut in done_futs:
+            cell = in_flight.pop(fut)
+            in_flight_cells.discard(cell)
+            _record_probe(fut.result())
+
+    try:
+        with _cpu_single_thread(dev):
+            while True:
+                brackets_cell: dict[CellKey, tuple[float, float, float]] = {
+                    c: cell_bracket(cell_probes[c]) for c in expected_cells
+                }
+                result_view = BenchmarkResult(probes, expected_cells, task_meta, statuses, candidate_axes)
+                brackets_100 = result_view.eval_brackets(weight_by=cfg.weight_by, agg=cfg.agg, p=cfg.p)
+
+                next_d_map: dict[CellKey, float] = {}
+                refinable: dict[str, list[CellKey]] = {}
+                active_refinable: dict[str, bool] = {}
+                for name in cand_names:
+                    cells_c: list[CellKey] = []
+                    for c in by_cand_cells[name]:
+                        lo, hi, _pt = brackets_cell[c]
+                        plist = cell_probes[c]
+                        if (hi - lo) <= cfg.tol or len(plist) >= cfg.max_cell_probes:
+                            continue
+                        d_next = next_difficulty(lo, hi, plist)
+                        if d_next is None:
+                            continue
+                        next_d_map[c] = d_next
+                        cells_c.append(c)
+                    refinable[name] = cells_c
+                    active_refinable[name] = bool(cells_c) or any(c[0] == name for c in in_flight_cells)
+
+                changed = _update_statuses(cand_names, brackets_100, active_refinable, statuses, cfg)
+                if changed and cache_path is not None and wrote_header:
+                    _append_status(cache_path, statuses)
+
+                timed_out = cfg.timeout_seconds is not None and (time.perf_counter() - t_start) >= cfg.timeout_seconds
+                hit_cap = cfg.max_probes is not None and (new_probes + len(in_flight)) >= cfg.max_probes
+
+                # Build prioritized dispatchable queue (excluding already in-flight cells).
+                ready_candidates: list[tuple[float, CellKey]] = []
+                lows = {n: brackets_100[n][0] for n in cand_names}
+                highs = {n: brackets_100[n][2] for n in cand_names}
+                active_cands = [n for n in cand_names if statuses[n] == "active" and refinable[n]]
+                if active_cands and not timed_out and not hit_cap:
+                    leader = max(active_cands, key=lambda n: (highs[n], lows[n]))
+                    for n in active_cands:
+                        ov = sum(
+                            1
+                            for other in cand_names
+                            if other != n and not (highs[n] < lows[other] or lows[n] > highs[other])
+                        )
+                        urgency = 1.0 + float(ov)
+                        if n == leader or (n != leader and not (highs[n] < lows[leader] or lows[n] > highs[leader])):
+                            urgency += 2.0
+                        if n in needed_by_transfer:
+                            urgency += 1.0
+                        for c in refinable[n]:
+                            if c in in_flight_cells or not _cell_ready(c):
+                                continue
+                            lo, hi, _pt = brackets_cell[c]
+                            gain = cell_w[c] * (hi - lo) * 0.5
+                            priority = urgency * gain / _effective_cost(c[1])
+                            ready_candidates.append((priority, c))
+
+                ready_candidates.sort(key=lambda item: item[0], reverse=True)
+
+                if use_pool and executor is not None:
+                    slots = cfg.workers - len(in_flight)
+                    if cfg.max_probes is not None:
+                        slots = min(slots, max(0, cfg.max_probes - new_probes - len(in_flight)))
+                    for _prio, cell in ready_candidates[: max(0, slots)]:
+                        cand_name, task_name, seed = cell
+                        cand = cand_map[cand_name]
+                        d_next = next_d_map[cell]
+                        task = task_map[task_name]
+                        steps = max(cfg.hpo.check_every, round(task.meta.default_steps * cfg.step_scale))
+                        warm = _warm_for_cell(cell, d_next)
+                        p_seed = seed * 10_000 + len(cell_probes[cell]) * 31
+                        fut = executor.submit(
+                            _worker_eval_probe,
+                            (
+                                cand,
+                                task_name,
+                                d_next,
+                                str(dev),
+                                cand.precision.compute_dtype,
+                                seed,
+                                steps,
+                                warm,
+                                cfg.weight_decay,
+                                cfg.hpo.check_every,
+                                p_seed,
+                            ),
+                        )
+                        in_flight[fut] = cell
+                        in_flight_cells.add(cell)
+
+                    if not in_flight:
+                        break
+                    rem_timeout = None
+                    if cfg.timeout_seconds is not None:
+                        rem_timeout = max(0.0, cfg.timeout_seconds - (time.perf_counter() - t_start))
+                    done, _ = wait(list(in_flight.keys()), timeout=rem_timeout, return_when=FIRST_COMPLETED)
+                    if not done:
+                        break
+                    _harvest(done)
+                else:
+                    if not ready_candidates:
+                        break
+                    cell = ready_candidates[0][1]
+                    cand_name, task_name, seed = cell
+                    cand = cand_map[cand_name]
+                    d_next = next_d_map[cell]
+                    task = task_map[task_name]
+                    steps = max(cfg.hpo.check_every, round(task.meta.default_steps * cfg.step_scale))
+                    warm = _warm_for_cell(cell, d_next)
+                    template = get_template(task, d_next, dev, cand.precision.compute_dtype, seed)
+                    p_seed = seed * 10_000 + len(cell_probes[cell]) * 31
+                    if probe_fn is not None:
+                        rec = probe_fn(
+                            cand,
+                            template,
+                            steps=steps,
+                            hpo=cfg.hpo,
+                            warm_starts=warm,
+                            weight_decay=cfg.weight_decay,
+                            seed=p_seed,
+                        )
+                    else:
+                        rec = evaluate_probe(
+                            cand,
+                            template,
+                            steps=steps,
+                            warm_starts=warm,
+                            weight_decay=cfg.weight_decay,
+                            check_every=cfg.hpo.check_every,
+                            seed=p_seed,
+                        )
+                    _record_probe(rec)
+    finally:
+        if executor is not None:
+            for fut in list(in_flight.keys()):
+                fut.cancel()
+            executor.shutdown(wait=True)
+
+    final_result = BenchmarkResult(probes, expected_cells, task_meta, statuses, candidate_axes)
+    if cache_path is not None:
+        if not wrote_header:
+            final_result.save(cache_path)
+        else:
+            _append_status(cache_path, statuses)
     return final_result

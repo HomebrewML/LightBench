@@ -11,15 +11,25 @@ from lightbench.cli import app
 runner = CliRunner()
 
 
-def test_cli_tasks() -> None:
+def test_cli_tasks_and_precisions() -> None:
     res = runner.invoke(app, ["tasks", "--family", "conditioning"])
-    assert res.exit_code == 0
+    assert res.exit_code == 0, res.stdout
     assert "ill_conditioned" in res.stdout
-    assert "rotated_quadratic" in res.stdout
+    assert "sylvester_quadratic" in res.stdout
     assert "rosenbrock" not in res.stdout
 
+    pres = runner.invoke(app, ["precisions"])
+    assert pres.exit_code == 0, pres.stdout
+    assert "amp_bf16" in pres.stdout
+    assert "grad_fp8_e4m3" in pres.stdout
 
-def test_cli_run_and_report(tmp_path: Path) -> None:
+    scheds = runner.invoke(app, ["schedules"])
+    assert scheds.exit_code == 0, scheds.stdout
+    assert "cosine" in scheds.stdout
+    assert "wsd" in scheds.stdout
+
+
+def test_cli_run_and_report_multi_axis(tmp_path: Path) -> None:
     out = tmp_path / "bench.jsonl"
     res = runner.invoke(
         app,
@@ -29,22 +39,20 @@ def test_cli_run_and_report(tmp_path: Path) -> None:
             "SGD",
             "--opt",
             "AdamW",
+            "--hpo",
+            "sobol",
+            "--budget",
+            "4",
             "--task",
             "ill_conditioned",
-            "--dtype",
+            "--precision",
             "float32",
-            "--dtype",
-            "bfloat16",
+            "--precision",
+            "amp_bf16",
             "--tol",
-            "0.25",
-            "--explore-configs",
-            "6",
-            "--warm-configs",
-            "2",
-            "--zoom-configs",
-            "2",
+            "0.3",
             "--steps-scale",
-            "0.25",
+            "0.125",
             "--device",
             "cpu",
             "--output",
@@ -57,10 +65,12 @@ def test_cli_run_and_report(tmp_path: Path) -> None:
     assert out.exists()
     assert "AdamW" in res.stdout
 
-    rep = runner.invoke(app, ["report", str(out), "--dtype", "bf16", "--group-by", "family"])
+    rep = runner.invoke(app, ["report", str(out), "--precision", "amp_bf16", "--group-by", "family"])
     assert rep.exit_code == 0, rep.stdout
     assert "conditioning" in rep.stdout
 
-    cmp = runner.invoke(app, ["report", str(out), "--dtype", "fp32", "--compare", "AdamW,SGD"])
+    cmp = runner.invoke(
+        app, ["report", str(out), "--precision", "fp32", "--compare", "AdamW[float32]/sobol,SGD[float32]/sobol"]
+    )
     assert cmp.exit_code == 0, cmp.stdout
-    assert "AdamW - SGD" in cmp.stdout
+    assert "AdamW[float32]/sobol - SGD[float32]/sobol" in cmp.stdout
