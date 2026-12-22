@@ -20,6 +20,7 @@ from torch import nn
 from torch._dynamo import config
 
 from lightbench import resolve_dtype
+from lightbench.hpo import PrismBOConfig, PrismBOSampler, TelemetryTracker, TrialTelemetry
 
 config.cache_size_limit = 2**16
 
@@ -55,6 +56,25 @@ def get_optim(optim: str | C.BaseOpt, params, **kwargs) -> C.BaseOpt:
     signature = inspect.signature(optim)
     o = optim(params, **{k: v for k, v in args.items() if k in signature.parameters})
     return o
+
+
+def _active_hparam_names(opt_callable) -> set[str]:
+    all_names = {"lr", "1mbeta1", "1mbeta2", "1mshampoo_beta"}
+    try:
+        params = inspect.signature(opt_callable).parameters
+    except (TypeError, ValueError):
+        return all_names
+    known_keys = ("lr", "betas", "beta", "shampoo_beta", "sam_step_size", "precond_lr")
+    if not any(k in params for k in known_keys):
+        return all_names
+    active = {"lr"}
+    if "betas" in params or "beta" in params:
+        active.add("1mbeta1")
+    if "betas" in params:
+        active.add("1mbeta2")
+    if any(k in params for k in ("shampoo_beta", "sam_step_size", "precond_lr")):
+        active.add("1mshampoo_beta")
+    return active
 
 
 class FailureCounter:
@@ -398,6 +418,8 @@ class Objective:
         self.end_time = int(os.environ.get("HEAVYBALL_BENCHMARK_TIMEOUT", 3600 * 4)) + time.time()
         self._last_loss = None
         self.disable_early_stopping = False
+        self.last_telemetry: Optional[TrialTelemetry] = None
+        self.collect_telemetry: bool = True
 
     def _move(self, module):
         if not hasattr(module, "to"):
@@ -434,8 +456,11 @@ class Objective:
             weight_decay=self.weight_decay,
             **self.kwargs,
         )
+        tracker = TelemetryTracker(o.param_groups, max_steps=self.steps) if self.collect_telemetry else None
         torch_hist = torch.empty(self.group, dtype=torch.float64, device=self.device)
         validator = self.validator.new()
+        has_valid_step = False
+        last_loss_cpu = float("nan")
 
         for i in range(self.steps // self.group):
             if hasattr(o, "train"):
@@ -450,12 +475,16 @@ class Objective:
 
             for j in range(self.group):
                 inp, tgt = self.data()
+                if tracker is not None:
+                    tracker.before_step()
 
                 def _closure():
                     loss = self.m() if inp is None else self.m(inp)
                     if self.loss_fn is not None:
                         loss = self.loss_fn(loss, tgt)
                     loss.backward()
+                    if tracker is not None:
+                        tracker.capture_grads()
                     return loss
 
                 try:
@@ -464,31 +493,50 @@ class Objective:
                     self.set_precond_init_scale = True
                     return self._inner(**input_kwargs)
 
-                o.zero_grad()
-
                 with torch.no_grad():
-                    torch_hist[j] = loss.detach()
+                    loss_det = loss.detach()
+                    torch_hist[j] = loss_det
+                    if tracker is not None:
+                        tracker.after_step(float(loss_det.item()))
+
+                o.zero_grad()
             if hasattr(o, "eval"):
                 o.eval()
             with torch.no_grad():
                 for loss in torch_hist:
                     loss_cpu = loss.item()
+                    last_loss_cpu = loss_cpu
+                    if not np.isfinite(loss_cpu):
+                        if tracker is not None:
+                            self.last_telemetry = tracker.finalize(diverged=True)
+                        return float("inf"), self.m, loss_cpu
                     win_condition_reached = allow_win_condition and self.win_condition(loss_cpu)
-                    if not np.isfinite(loss_cpu) or win_condition_reached:
-                        return validator.ema_states.min().item(), self.m, loss_cpu
                     validator_triggered = validator(loss).item()
+                    has_valid_step = True
+                    if win_condition_reached:
+                        if tracker is not None:
+                            self.last_telemetry = tracker.finalize(diverged=False)
+                        return min(validator.ema_states.min().item(), loss_cpu), self.m, loss_cpu
                     if allow_validator_stop and validator_triggered:
+                        if tracker is not None:
+                            self.last_telemetry = tracker.finalize(diverged=False)
                         return validator.ema_states.min().item(), self.m, loss_cpu
-        return validator.ema_states.min().item(), self.m, loss.item()
+        if tracker is not None:
+            self.last_telemetry = tracker.finalize(diverged=not has_valid_step)
+        target_val = validator.ema_states.min().item() if has_valid_step else float("inf")
+        return target_val, self.m, last_loss_cpu
 
     def objective(self, params):
         self.attempt += 1
         target, _, loss = self._inner(params)
         params_log10 = np.log10(np.array(params, dtype=np.float64))
         self.hyperparam_log_history.append(params_log10)
-        if self.best_loss is None or loss < self.best_loss or not np.isfinite(self.best_loss):
+        if np.isfinite(loss) and (self.best_loss is None or loss < self.best_loss or not np.isfinite(self.best_loss)):
             self.best_loss = loss
             self.best_at = self.attempt
+            self.avg = np.log(np.array(params))
+        elif self.best_loss is None:
+            self.best_loss = loss
             self.avg = np.log(np.array(params))
         if not self.disable_early_stopping:
             if self.best_at * 8 < self.attempt and self.attempt - self.best_at > self.warmup_trials:
@@ -677,6 +725,8 @@ def trial(
     *,
     device: torch.device | str = "cuda",
     dtype: torch.dtype | str | None = None,
+    sampler: str | optuna.samplers.BaseSampler = "prism",
+    prism_config: Optional[PrismBOConfig] = None,
 ):
     if data is None:
         data = _none_data
@@ -793,25 +843,53 @@ def trial(
         prev_best = float("inf")
         callback_results = None
         try:
-            sampler = AutoSampler(
-                seed=0x123125,
-                search_space={
-                    "lr": optuna.distributions.FloatDistribution(1e-7, 100, log=True),
-                    "1mbeta1": optuna.distributions.FloatDistribution(1e-5, 1, log=True),
-                    "1mbeta2": optuna.distributions.FloatDistribution(1e-7, 1, log=True),
-                    "1mshampoo_beta": optuna.distributions.FloatDistribution(1e-7, 1, log=True),
-                },
-            )
-            study = optuna.create_study(direction="minimize", sampler=sampler)
+            full_distributions = {
+                "lr": optuna.distributions.FloatDistribution(1e-7, 100, log=True),
+                "1mbeta1": optuna.distributions.FloatDistribution(1e-5, 1, log=True),
+                "1mbeta2": optuna.distributions.FloatDistribution(1e-7, 1, log=True),
+                "1mshampoo_beta": optuna.distributions.FloatDistribution(1e-7, 1, log=True),
+            }
+            active_names = _active_hparam_names(opt_callable)
+            active_search_space = {k: v for k, v in full_distributions.items() if k in active_names}
+
+            if isinstance(sampler, optuna.samplers.BaseSampler):
+                opt_sampler = sampler
+            elif sampler == "prism":
+                opt_sampler = PrismBOSampler(
+                    search_space=active_search_space,
+                    config=prism_config,
+                    seed=0x123125,
+                )
+            elif sampler == "hebo":
+                opt_sampler = AutoSampler(
+                    seed=0x123125,
+                    search_space=active_search_space,
+                )
+            else:
+                raise ValueError(f"Unknown sampler: {sampler}")
+
+            study = optuna.create_study(direction="minimize", sampler=opt_sampler)
 
             def _optuna_objective(trial):
                 nonlocal prev_best
                 set_seed(0x12312)
                 lr = trial.suggest_float("lr", 1e-7, 100, log=True)
-                one_minus_beta1 = trial.suggest_float("1mbeta1", 1e-5, 1, log=True)
-                one_minus_beta2 = trial.suggest_float("1mbeta2", 1e-7, 1, log=True)
-                one_minus_shampoo_beta = trial.suggest_float("1mshampoo_beta", 1e-7, 1, log=True)
+                one_minus_beta1 = (
+                    trial.suggest_float("1mbeta1", 1e-5, 1, log=True) if "1mbeta1" in active_names else 0.1
+                )
+                one_minus_beta2 = (
+                    trial.suggest_float("1mbeta2", 1e-7, 1, log=True) if "1mbeta2" in active_names else 1e-3
+                )
+                one_minus_shampoo_beta = (
+                    trial.suggest_float("1mshampoo_beta", 1e-7, 1, log=True)
+                    if "1mshampoo_beta" in active_names
+                    else 0.05
+                )
                 out = obj.objective((lr, one_minus_beta1, one_minus_beta2, one_minus_shampoo_beta))
+                if obj.last_telemetry is not None:
+                    trial.set_user_attr("telemetry", obj.last_telemetry.to_dict())
+                    if isinstance(opt_sampler, PrismBOSampler):
+                        opt_sampler.attach_telemetry(trial.number, obj.last_telemetry)
                 if out < prev_best:
                     prev_best = out
                     winning_params.update({
@@ -827,7 +905,7 @@ def trial(
             set_seed()
             try:
                 study.optimize(_optuna_objective, n_trials=trials)
-            except WinConditionMet:
+            except (WinConditionMet, Stop):
                 pass
             callback_results = getattr(obj, "callback_results", None)
         finally:
