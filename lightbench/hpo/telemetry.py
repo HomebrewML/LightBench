@@ -96,6 +96,38 @@ class GroupDiagnostics:
     group_stability_margin: float = 1.5
     lr_diagnostic: float = 0.0
     n_pairs: int = 0
+    # v4 rich parameter stats
+    param_rms_init: float = 0.0
+    param_rms_final: float = 0.0
+    param_std_final: float = 0.0
+    param_mean_abs_final: float = 0.0
+    param_rms_spread: float = 1.0
+    # v4 rich gradient stats
+    grad_rms_mean: float = 0.0
+    grad_std_mean: float = 0.0
+    grad_norm_cv: float = 0.0
+    grad_snr_lag2: float = 0.0
+    # v4 update & geometry stats
+    update_to_weight_early: float = 0.0
+    update_to_weight_late: float = 0.0
+    radial_update_cos_mean: float = 0.0
+    radial_update_cos_late: float = 0.0
+    update_grad_cos_mean: float = 0.0
+    # v4 multi-step windowed trajectory stats
+    path_efficiency_mean: float = 0.0
+    path_efficiency_early: float = 0.0
+    path_efficiency_late: float = 0.0
+    window_hypergrad_mean: float = 0.0
+    window_hypergrad_early: float = 0.0
+    window_hypergrad_late: float = 0.0
+    window_overshoot_rho: float = 0.0
+    progress_share: float = 0.0
+    # v5 multi-role hypergradient & scale-invariant update-RMS stats
+    lr_hypergrad_raw: float = 0.0
+    window_lr_hypergrad_raw: float = 0.0
+    wd_hypergrad_cos: float = 0.0  # sign matches dL/d(log wd): <0 => increase WD
+    mom_hypergrad_cos: float = 0.0  # sign matches dL/d(1mbeta1): <0 => increase 1mbeta1 (less mom)
+    u2w_rms_median: float = 0.0  # median per-tensor rms(dw) / (rms(w) + eps)
 
     def recompute_diagnostic(
         self,
@@ -131,6 +163,36 @@ class GroupDiagnostics:
         return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
 
 
+TELEMETRY_FEATURE_NAMES: tuple[str, ...] = (
+    "loss_slope_log",
+    "loss_slope_early",
+    "loss_slope_late",
+    "loss_curvature",
+    "loss_auc_norm",
+    "oscillation_rate",
+    "total_variation_excess",
+    "instability_index",
+    "proj_drop_norm",
+    "h_mean",
+    "h_early",
+    "h_late",
+    "h_diff",
+    "win_h_mean",
+    "win_h_diff",
+    "path_eff_mean",
+    "path_eff_late",
+    "log_u2w_med",
+    "u2w_log_spread",
+    "grad_snr_mean",
+    "grad_norm_cv",
+    "radial_update_cos_mean",
+    "update_grad_cos_mean",
+    "log_param_growth",
+    "log_grad_growth",
+    "progress_entropy",
+)
+
+
 @dataclass
 class TrialTelemetry:
     """Full trajectory, stability, and per-group diagnostic summary of one trial."""
@@ -155,6 +217,90 @@ class TrialTelemetry:
     stalled: bool = False
     groups: dict[str, GroupDiagnostics] = field(default_factory=dict)
     global_diagnostic: float = 0.0
+    # v4 trajectory & cross-group summary fields
+    loss_tail_mean: float = float("nan")
+    loss_slope_early: float = 0.0
+    loss_slope_late: float = 0.0
+    loss_curvature: float = 0.0
+    loss_auc_norm: float = 1.0
+    u2w_log_spread: float = 0.0
+    progress_entropy: float = 1.0
+    is_stochastic: bool = False
+    early_pruned: bool = False
+
+    def feature_vector(self) -> tuple[list[str], np.ndarray]:
+        """Return a fixed-order, finite feature vector summarizing trajectory and group dynamics."""
+        if math.isfinite(self.loss_final) and math.isfinite(self.projected_loss) and abs(self.loss_final) > 1e-12:
+            drop = self.loss_final - self.projected_loss
+            scale = max(abs(self.loss_final) * 0.1, 0.05)
+            unc = self.projected_uncertainty if math.isfinite(self.projected_uncertainty) else 10.0
+            conf = 1.0 / (1.0 + unc / max(abs(self.projected_loss), 0.1))
+            proj_drop = float(np.clip((drop / scale) * conf, -5.0, 5.0))
+        else:
+            proj_drop = 0.0
+
+        gs = list(self.groups.values())
+        if gs:
+            h_mean = float(np.mean([g.hypergrad_alignment_mean for g in gs]))
+            h_early = float(np.mean([g.hypergrad_alignment_early for g in gs]))
+            h_late = float(np.mean([g.hypergrad_alignment_late for g in gs]))
+            h_diff = h_late - h_early
+            win_h_vals = [g.window_hypergrad_mean for g in gs]
+            win_h_mean = float(np.mean(win_h_vals))
+            win_h_diff = float(np.mean([g.window_hypergrad_late - g.window_hypergrad_early for g in gs]))
+            pe_mean = float(np.mean([g.path_efficiency_mean for g in gs]))
+            pe_late = float(np.mean([g.path_efficiency_late for g in gs]))
+            u2ws = [g.update_to_weight_median for g in gs if g.update_to_weight_median > 1e-12]
+            log_u2w = float(np.clip(math.log10(float(np.median(u2ws))), -10.0, 2.0)) if u2ws else -10.0
+            grad_snr = float(np.mean([g.grad_snr_mean for g in gs]))
+            grad_cv = float(np.mean([g.grad_norm_cv for g in gs]))
+            rad_cos = float(np.mean([g.radial_update_cos_mean for g in gs]))
+            ug_cos = float(np.mean([g.update_grad_cos_mean for g in gs]))
+            pgs = [max(g.param_growth_ratio, 1e-6) for g in gs]
+            ggs = [max(g.grad_growth_ratio, 1e-6) for g in gs]
+            log_pg = float(np.clip(math.log10(float(np.median(pgs))), -4.0, 4.0))
+            log_gg = float(np.clip(math.log10(float(np.median(ggs))), -4.0, 4.0))
+        else:
+            h_mean = h_early = h_late = h_diff = 0.0
+            win_h_mean = win_h_diff = 0.0
+            pe_mean = pe_late = 0.0
+            log_u2w = -10.0
+            grad_snr = grad_cv = rad_cos = ug_cos = 0.0
+            log_pg = log_gg = 0.0
+
+        vals = np.array(
+            [
+                _safe_float(self.loss_slope_log),
+                _safe_float(self.loss_slope_early),
+                _safe_float(self.loss_slope_late),
+                _safe_float(self.loss_curvature),
+                _safe_float(self.loss_auc_norm, 1.0),
+                _safe_float(self.oscillation_rate),
+                _safe_float(self.total_variation_excess),
+                _safe_float(self.instability_index),
+                _safe_float(proj_drop),
+                _safe_float(h_mean),
+                _safe_float(h_early),
+                _safe_float(h_late),
+                _safe_float(h_diff),
+                _safe_float(win_h_mean),
+                _safe_float(win_h_diff),
+                _safe_float(pe_mean),
+                _safe_float(pe_late),
+                _safe_float(log_u2w, -10.0),
+                _safe_float(self.u2w_log_spread),
+                _safe_float(grad_snr),
+                _safe_float(grad_cv),
+                _safe_float(rad_cos),
+                _safe_float(ug_cos),
+                _safe_float(log_pg),
+                _safe_float(log_gg),
+                _safe_float(self.progress_entropy, 1.0),
+            ],
+            dtype=np.float64,
+        )
+        vals = np.where(np.isfinite(vals), vals, 0.0)
+        return list(TELEMETRY_FEATURE_NAMES), vals
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -165,15 +311,10 @@ class TrialTelemetry:
     def from_dict(cls, data: Mapping[str, Any]) -> "TrialTelemetry":
         groups_raw = data.get("groups", {})
         groups = {
-            k: (v if isinstance(v, GroupDiagnostics) else GroupDiagnostics.from_dict(v))
-            for k, v in groups_raw.items()
+            k: (v if isinstance(v, GroupDiagnostics) else GroupDiagnostics.from_dict(v)) for k, v in groups_raw.items()
         }
         loss_curve = [(int(s), float(v)) for s, v in data.get("loss_curve", [])]
-        kwargs = {
-            k: v
-            for k, v in data.items()
-            if k in cls.__dataclass_fields__ and k not in ("groups", "loss_curve")
-        }
+        kwargs = {k: v for k, v in data.items() if k in cls.__dataclass_fields__ and k not in ("groups", "loss_curve")}
         return cls(**kwargs, groups=groups, loss_curve=loss_curve)
 
 
@@ -255,6 +396,40 @@ def _build_pair_starts(max_steps: int, sample_pairs: int) -> set[int]:
     return starts
 
 
+def _build_windows(max_steps: int, n_windows: int = 8) -> tuple[int, set[int]]:
+    """Choose non-overlapping trajectory window start steps and window width W."""
+    win_len = max(3, min(5, max_steps // 12)) if max_steps >= 8 else max(2, max_steps - 1)
+    if max_steps <= win_len:
+        return max(1, win_len), set()
+    max_start = max_steps - 1 - win_len
+    if max_start <= 0:
+        return win_len, {0}
+    stride = max(win_len, max_start // max(n_windows - 1, 1))
+    starts: list[int] = []
+    t = 0
+    while t <= max_start and len(starts) < n_windows:
+        starts.append(t)
+        t += stride
+    if max_start not in starts and (not starts or max_start - starts[-1] >= win_len):
+        starts.append(max_start)
+    return win_len, set(starts)
+
+
+def _log_slope(steps_arr: np.ndarray, vals_arr: np.ndarray) -> float:
+    if len(vals_arr) < 2:
+        return 0.0
+    pos = vals_arr > 0.0
+    if int(np.sum(pos)) < 2:
+        return 0.0
+    lt = np.log(steps_arr[pos] + 1.0)
+    ly = np.log(np.maximum(vals_arr[pos], 1e-18))
+    dt = lt - float(np.mean(lt))
+    denom = float(np.dot(dt, dt))
+    if denom < 1e-12:
+        return 0.0
+    return float(np.clip(float(np.dot(dt, ly - float(np.mean(ly)))) / denom, -4.0, 2.0))
+
+
 class _GroupAccumulator:
     __slots__ = (
         "name",
@@ -267,6 +442,28 @@ class _GroupAccumulator:
         "hypergrad_steps",
         "overshoots",
         "grad_snrs",
+        "grad_snrs_lag2",
+        "param_rms_init",
+        "param_rms_final",
+        "param_std_final",
+        "param_mean_abs_final",
+        "param_rms_spread",
+        "grad_rms_vals",
+        "grad_std_vals",
+        "radial_update_cos",
+        "update_grad_cos",
+        "path_effs",
+        "win_hypergrads",
+        "win_overshoots",
+        "win_active",
+        "win_start_step",
+        "win_start_weights",
+        "win_after_start_weights",
+        "win_start_grad",
+        "win_path_len",
+        "win_prev_grad",
+        "win_prev_grad_step",
+        "descent_sum",
         "nonfinite_grad",
         "nonfinite_param",
         "nonfinite_update",
@@ -277,6 +474,14 @@ class _GroupAccumulator:
         "prev_step",
         "prev_loss",
         "pair_losses",
+        "prev2_grad",
+        "prev2_delta",
+        "prev2_step",
+        "lr_hg_raws",
+        "win_lr_hg_raws",
+        "wd_hypergrads",
+        "mom_hypergrads",
+        "u2w_rms_ratios",
     )
 
     def __init__(self, name: str, params: list[nn.Parameter]) -> None:
@@ -290,6 +495,28 @@ class _GroupAccumulator:
         self.hypergrad_steps: list[int] = []
         self.overshoots: list[float] = []
         self.grad_snrs: list[float] = []
+        self.grad_snrs_lag2: list[float] = []
+        self.param_rms_init = 0.0
+        self.param_rms_final = 0.0
+        self.param_std_final = 0.0
+        self.param_mean_abs_final = 0.0
+        self.param_rms_spread = 1.0
+        self.grad_rms_vals: list[float] = []
+        self.grad_std_vals: list[float] = []
+        self.radial_update_cos: list[float] = []
+        self.update_grad_cos: list[float] = []
+        self.path_effs: list[float] = []
+        self.win_hypergrads: list[float] = []
+        self.win_overshoots: list[float] = []
+        self.win_active = False
+        self.win_start_step: int | None = None
+        self.win_start_weights: list[torch.Tensor] | None = None
+        self.win_after_start_weights: list[torch.Tensor] | None = None
+        self.win_start_grad: list[torch.Tensor | None] | None = None
+        self.win_path_len = 0.0
+        self.win_prev_grad: list[torch.Tensor | None] | None = None
+        self.win_prev_grad_step: int | None = None
+        self.descent_sum = 0.0
         self.nonfinite_grad = False
         self.nonfinite_param = False
         self.nonfinite_update = False
@@ -300,6 +527,14 @@ class _GroupAccumulator:
         self.prev_step: int | None = None
         self.prev_loss: float | None = None
         self.pair_losses: list[float] = []
+        self.prev2_grad: list[torch.Tensor | None] | None = None
+        self.prev2_delta: list[torch.Tensor] | None = None
+        self.prev2_step: int | None = None
+        self.lr_hg_raws: list[float] = []
+        self.win_lr_hg_raws: list[float] = []
+        self.wd_hypergrads: list[float] = []
+        self.mom_hypergrads: list[float] = []
+        self.u2w_rms_ratios: list[float] = []
 
 
 class TelemetryTracker:
@@ -320,12 +555,14 @@ class TelemetryTracker:
         group_names: Sequence[str] | None = None,
         max_curve_points: int = 128,
         capture_every_step_norms: bool = False,
+        n_windows: int = 6,
     ) -> None:
         self.max_steps = max(int(max_steps), 1)
         self.sample_pairs = int(sample_pairs)
         self.max_curve_points = int(max_curve_points)
         self.capture_every_step_norms = bool(capture_every_step_norms)
         self._pair_starts = _build_pair_starts(self.max_steps, self.sample_pairs)
+        self._win_len, self._win_starts = _build_windows(self.max_steps, n_windows=n_windows)
         self._step = 0
         self._loss_all: list[tuple[int, float]] = []
         self._curve_stride = max(1, self.max_steps // max(self.max_curve_points, 1))
@@ -333,6 +570,7 @@ class TelemetryTracker:
         self._divergence_step: int | None = None
         self._divergence_reason: str | None = None
         self._snapshot_active = False
+        self._win_step_snapshot = False
         self._captured_grads: dict[int, list[torch.Tensor | None]] = {}
 
         self._groups: list[_GroupAccumulator] = []
@@ -367,31 +605,54 @@ class TelemetryTracker:
     def _should_follow(self, step: int) -> bool:
         return (step - 1) in self._pair_starts
 
+    def _in_any_window(self, step: int) -> bool:
+        return any(ws <= step < ws + self._win_len for ws in self._win_starts)
+
     @torch.no_grad()
     def before_step(self) -> None:
-        """Snapshot detached parameters when the current step starts a telemetry pair."""
+        """Snapshot detached parameters when the current step starts a telemetry pair or window."""
         self._captured_grads.clear()
-        if not self._should_snapshot(self._step):
-            self._snapshot_active = False
+        want_pair = self._should_snapshot(self._step)
+        want_win_start = self._step in self._win_starts
+        want_win_mid = any(acc.win_active for acc in self._groups)
+        self._snapshot_active = want_pair
+        self._win_step_snapshot = want_win_start or want_win_mid
+        if not (want_pair or self._win_step_snapshot):
             return
-        self._snapshot_active = True
         for acc in self._groups:
-            acc.prev_weights = [p.detach().clone() for p in acc.params]
+            snaps = [p.detach().clone() for p in acc.params]
+            if want_pair or self._win_step_snapshot:
+                acc.prev_weights = snaps
+            if want_win_start:
+                acc.win_active = True
+                acc.win_start_step = self._step
+                acc.win_start_weights = snaps
+                acc.win_after_start_weights = None
+                acc.win_start_grad = None
+                acc.win_path_len = 0.0
 
     @torch.no_grad()
     def capture_grads(self) -> None:
         """Snapshot current p.grad inside closure() right after backward() for optimizers that clear grads inside step()."""
-        if not (self._snapshot_active or self._should_follow(self._step) or self.capture_every_step_norms):
+        need_win_end = any(
+            acc.win_active and acc.win_start_step is not None and self._step == acc.win_start_step + self._win_len
+            for acc in self._groups
+        )
+        if not (
+            self._snapshot_active
+            or self._should_follow(self._step)
+            or self._win_step_snapshot
+            or need_win_end
+            or self.capture_every_step_norms
+        ):
             return
         self._captured_grads.clear()
         for g_idx, acc in enumerate(self._groups):
-            self._captured_grads[g_idx] = [
-                p.grad.detach().clone() if p.grad is not None else None for p in acc.params
-            ]
+            self._captured_grads[g_idx] = [p.grad.detach().clone() if p.grad is not None else None for p in acc.params]
 
     @torch.no_grad()
     def after_step(self, loss_val: float | torch.Tensor) -> None:
-        """Record loss, per-group norms, unbiased hypergradient alignment, and crash flags."""
+        """Record loss, per-group norms, unbiased hypergradient alignment, windowed trajectory, and crash flags."""
         step = self._step
         self._step += 1
 
@@ -410,52 +671,119 @@ class TelemetryTracker:
 
         want_follow = self._should_follow(step)
         want_snapshot = self._snapshot_active
+        want_win_step = self._win_step_snapshot
         self._snapshot_active = False
+        self._win_step_snapshot = False
+        need_win_end = any(
+            acc.win_active and acc.win_start_step is not None and step == acc.win_start_step + self._win_len
+            for acc in self._groups
+        )
 
-        if not (want_snapshot or want_follow or self.capture_every_step_norms or self._diverged):
+        if not (
+            want_snapshot
+            or want_follow
+            or want_win_step
+            or need_win_end
+            or self.capture_every_step_norms
+            or self._diverged
+        ):
             self._captured_grads.clear()
             return
 
         for g_idx, acc in enumerate(self._groups):
             cap_g = self._captured_grads.get(g_idx)
             p_sq = 0.0
+            pw_sq = 0.0
             g_sq = 0.0
             u_sq = 0.0
+            p_numel = 0
+            g_numel = 0
+            p_sum = 0.0
+            p_abs_sum = 0.0
+            g_sum = 0.0
+            tensor_rms_list: list[float] = []
+            dot_dw_w = 0.0
+            dot_dw_neg_g = 0.0
             has_grad = False
-            has_update = want_snapshot and acc.prev_weights is not None
+            has_update = (want_snapshot or want_win_step) and acc.prev_weights is not None
 
             cur_grads: list[torch.Tensor | None] = []
             cur_deltas: list[torch.Tensor] | None = [] if want_snapshot else None
 
-            # Accumulate dot products for step-pair metrics (pair t -> t+1).
             dot_g_next_dw = 0.0
             dot_g_next_g_prev = 0.0
             dot_g_prev_dw = 0.0
             prev_g_sq = 0.0
             prev_dw_sq = 0.0
+            dot_g_lag2 = 0.0
+            prev2_g_sq = 0.0
+            dot_g_prev2_dw = 0.0
+            prev2_dw_sq = 0.0
+            dot_g_w = 0.0
+            tensor_u2w_rms: list[float] = []
             can_pair = (
-                want_follow
-                and acc.prev_step == step - 1
-                and acc.prev_delta is not None
-                and acc.prev_grad is not None
+                want_follow and acc.prev_step == step - 1 and acc.prev_delta is not None and acc.prev_grad is not None
+            )
+            can_lag2 = acc.prev2_step == step - 2 and acc.prev2_grad is not None
+            win_is_start = acc.win_active and acc.win_start_step == step
+            win_is_end = (
+                acc.win_active
+                and acc.win_start_step is not None
+                and step == acc.win_start_step + self._win_len
+                and acc.win_start_weights is not None
             )
 
+            win_dW_sq = 0.0
+            win_dot_g_dW = 0.0
+            win_dot_g_dWc = 0.0
+            win_dot_g0_dWc = 0.0
+            win_g_sq = 0.0
+            # Track fast path: keep fp32 tensors in fp32 for speed, keep fp64 tensors in fp64 for precision.
             for i, p in enumerate(acc.params):
                 pf = p.detach()
+                pw: torch.Tensor | None = None
+                pw_sq_i = 0.0
                 if not torch.isfinite(pf).all():
                     acc.nonfinite_param = True
                 else:
-                    pn = float(pf.double().square().sum().item())
+                    pn = float((pf * pf).sum().item())
                     p_sq += pn
+                    nt = int(pf.numel())
+                    if nt > 0:
+                        p_numel += nt
+                        p_sum += float(pf.sum().item())
+                        p_abs_sum += float(pf.abs().sum().item())
+                        tensor_rms_list.append(math.sqrt(max(pn / nt, 0.0)))
 
                 if has_update:
-                    dw = pf - acc.prev_weights[i]  # type: ignore[index]
+                    pw = acc.prev_weights[i]  # type: ignore[index]
+                    if torch.isfinite(pw).all():
+                        pw_sq_i = float((pw * pw).sum().item())
+                        pw_sq += pw_sq_i
+                    dw = pf - pw
                     if not torch.isfinite(dw).all():
                         acc.nonfinite_update = True
                     else:
-                        u_sq += float(dw.double().square().sum().item())
+                        u_sq_i = float((dw * dw).sum().item())
+                        u_sq += u_sq_i
+                        if not acc.nonfinite_param:
+                            dot_dw_w += float((dw * pw).sum().item())
+                            if want_snapshot and pw_sq_i > 1e-24:
+                                tensor_u2w_rms.append(math.sqrt(max(u_sq_i, 0.0) / pw_sq_i))
                     if cur_deltas is not None:
                         cur_deltas.append(dw)
+                else:
+                    dw = None
+
+                # Window endpoint weight is prev_weights (w_{t0+W}) — the exact point where g_{t0+W} was evaluated.
+                dW = None
+                dWc = None
+                if win_is_end and acc.win_start_weights is not None:
+                    w_end = acc.prev_weights[i] if acc.prev_weights is not None else pf
+                    dW = w_end - acc.win_start_weights[i]
+                    win_dW_sq += float((dW * dW).sum().item())
+                    if acc.win_after_start_weights is not None and i < len(acc.win_after_start_weights):
+                        dWc = w_end - acc.win_after_start_weights[i]
 
                 g = p.grad
                 if g is None and cap_g is not None and i < len(cap_g):
@@ -467,26 +795,70 @@ class TelemetryTracker:
                         acc.nonfinite_grad = True
                         cur_grads.append(None)
                     else:
-                        g_sq += float(gf.double().square().sum().item())
+                        gn_i = float((gf * gf).sum().item())
+                        g_sq += gn_i
+                        nt_g = int(gf.numel())
+                        if nt_g > 0:
+                            g_numel += nt_g
+                            g_sum += float(gf.sum().item())
+                        if not acc.nonfinite_param:
+                            w_ref = pw if (has_update and pw is not None) else pf
+                            if torch.isfinite(w_ref).all():
+                                dot_g_w += float((gf * w_ref).sum().item())
+                        if has_update and dw is not None and not acc.nonfinite_update:
+                            dot_dw_neg_g += float((-(gf) * dw).sum().item())
                         if can_pair:
                             pdw = acc.prev_delta[i]  # type: ignore[index]
                             pg = acc.prev_grad[i]  # type: ignore[index]
-                            if pg is not None and pdw is not None and torch.isfinite(pdw).all() and torch.isfinite(pg).all():
-                                gfd = gf.double()
-                                pdwd = pdw.double()
-                                pgd = pg.double()
-                                dot_g_next_dw += float((gfd * pdwd).sum().item())
-                                dot_g_next_g_prev += float((gfd * pgd).sum().item())
-                                dot_g_prev_dw += float((pgd * pdwd).sum().item())
-                                prev_g_sq += float(pgd.square().sum().item())
-                                prev_dw_sq += float(pdwd.square().sum().item())
-                        cur_grads.append(gf.clone() if want_snapshot else None)
+                            if (
+                                pg is not None
+                                and pdw is not None
+                                and torch.isfinite(pdw).all()
+                                and torch.isfinite(pg).all()
+                            ):
+                                dot_g_next_dw += float((gf * pdw).sum().item())
+                                dot_g_next_g_prev += float((gf * pg).sum().item())
+                                dot_g_prev_dw += float((pg * pdw).sum().item())
+                                prev_g_sq += float((pg * pg).sum().item())
+                                prev_dw_sq += float((pdw * pdw).sum().item())
+                        if can_lag2 and acc.prev2_grad is not None:
+                            p2g = acc.prev2_grad[i]
+                            if p2g is not None and torch.isfinite(p2g).all():
+                                dot_g_lag2 += float((gf * p2g).sum().item())
+                                prev2_g_sq += float((p2g * p2g).sum().item())
+                            if acc.prev2_delta is not None and i < len(acc.prev2_delta):
+                                p2dw = acc.prev2_delta[i]
+                                if p2dw is not None and torch.isfinite(p2dw).all():
+                                    dot_g_prev2_dw += float((gf * p2dw).sum().item())
+                                    prev2_dw_sq += float((p2dw * p2dw).sum().item())
+                        if win_is_end and dW is not None:
+                            win_dot_g_dW += float((gf * dW).sum().item())
+                            win_g_sq += gn_i
+                            if dWc is not None and acc.win_start_grad is not None and i < len(acc.win_start_grad):
+                                g0 = acc.win_start_grad[i]
+                                if g0 is not None and torch.isfinite(g0).all():
+                                    win_dot_g_dWc += float((gf * dWc).sum().item())
+                                    win_dot_g0_dWc += float((g0 * dWc).sum().item())
+                        keep_g = want_snapshot or win_is_start or (step in self._pair_starts)
+                        cur_grads.append(gf.clone() if keep_g else None)
                 else:
                     cur_grads.append(None)
 
             p_norm = math.sqrt(max(p_sq, 0.0))
             if math.isfinite(p_norm) and not acc.nonfinite_param:
                 acc.param_norms.append(p_norm)
+                if p_numel > 0:
+                    p_rms = math.sqrt(max(p_sq / p_numel, 0.0))
+                    p_mean = p_sum / p_numel
+                    p_var = max(p_sq / p_numel - p_mean * p_mean, 0.0)
+                    if acc.param_rms_init == 0.0:
+                        acc.param_rms_init = p_rms
+                    acc.param_rms_final = p_rms
+                    acc.param_std_final = math.sqrt(p_var)
+                    acc.param_mean_abs_final = p_abs_sum / p_numel
+                    pos_rms = [r for r in tensor_rms_list if r > 1e-12]
+                    if len(pos_rms) >= 2:
+                        acc.param_rms_spread = float(max(pos_rms) / min(pos_rms))
                 if len(acc.param_norms) >= 2 and acc.param_norms[0] > _EPS:
                     if p_norm > 10.0 * acc.param_norms[0]:
                         acc.exploded = True
@@ -494,17 +866,43 @@ class TelemetryTracker:
             if has_grad and not acc.nonfinite_grad:
                 g_norm = math.sqrt(max(g_sq, 0.0))
                 acc.grad_norms.append(g_norm)
+                if g_numel > 0:
+                    g_rms = math.sqrt(max(g_sq / g_numel, 0.0))
+                    g_mean = g_sum / g_numel
+                    g_var = max(g_sq / g_numel - g_mean * g_mean, 0.0)
+                    acc.grad_rms_vals.append(g_rms)
+                    acc.grad_std_vals.append(math.sqrt(g_var))
+                pw_norm = math.sqrt(max(pw_sq, 0.0)) if has_update else p_norm
+                if want_snapshot and not acc.nonfinite_param and g_norm > _EPS and pw_norm > _EPS:
+                    # dL/d(log wd) = <g_t, -lr*wd*w_t> -> sign matches -<g_t, w_t> (pre-step weight)
+                    acc.wd_hypergrads.append(float(np.clip(-dot_g_w / (g_norm * pw_norm), -1.0, 1.0)))
                 if len(acc.grad_norms) >= 2 and acc.grad_norms[0] > _EPS:
                     if g_norm > 1e3 * max(acc.grad_norms[0], 1e-6):
                         acc.exploded = True
 
             if has_update and not acc.nonfinite_update:
                 u_norm = math.sqrt(max(u_sq, 0.0))
-                acc.update_norms.append(u_norm)
-                ratio = u_norm / (p_norm + _EPS)
-                acc.u2w_ratios.append(ratio)
-                if ratio > 1.0 and p_norm > 1e-6:
-                    acc.exploded = True
+                if want_snapshot:
+                    acc.update_norms.append(u_norm)
+                    ratio = u_norm / (p_norm + _EPS)
+                    acc.u2w_ratios.append(ratio)
+                    if tensor_u2w_rms:
+                        acc.u2w_rms_ratios.append(float(np.median(tensor_u2w_rms)))
+                    if ratio > 1.0 and p_norm > 1e-6:
+                        acc.exploded = True
+                    if u_norm > _EPS and p_norm > _EPS:
+                        acc.radial_update_cos.append(float(np.clip(dot_dw_w / (u_norm * p_norm), -1.0, 1.0)))
+                    if has_grad and not acc.nonfinite_grad:
+                        g_norm = math.sqrt(max(g_sq, 0.0))
+                        if u_norm > _EPS and g_norm > _EPS:
+                            acc.update_grad_cos.append(float(np.clip(dot_dw_neg_g / (u_norm * g_norm), -1.0, 1.0)))
+                        acc.descent_sum += max(dot_dw_neg_g, 0.0)
+                if (
+                    acc.win_active
+                    and acc.win_start_step is not None
+                    and acc.win_start_step <= step < acc.win_start_step + self._win_len
+                ):
+                    acc.win_path_len += u_norm
 
             if can_pair and not acc.nonfinite_grad:
                 denom_align = math.sqrt(max(g_sq, 0.0) * max(prev_dw_sq, 0.0))
@@ -512,6 +910,7 @@ class TelemetryTracker:
                     align = float(np.clip(dot_g_next_dw / denom_align, -1.0, 1.0))
                     acc.hypergrad_aligns.append(align)
                     acc.hypergrad_steps.append(step - 1)
+                    acc.lr_hg_raws.append(float(dot_g_next_dw))
                     if math.isfinite(loss_f) and acc.prev_loss is not None:
                         acc.pair_losses.append(loss_f - acc.prev_loss)
 
@@ -524,6 +923,52 @@ class TelemetryTracker:
                     # rho = <(g_{t+1} - g_t), dw_t> / <-g_t, dw_t>
                     rho = (dot_g_next_dw - dot_g_prev_dw) / denom_ov
                     acc.overshoots.append(float(np.clip(rho, -5.0, 20.0)))
+
+            if can_lag2 and not acc.nonfinite_grad:
+                denom_l2 = math.sqrt(max(g_sq, 0.0) * max(prev2_g_sq, 0.0))
+                if denom_l2 > _EPS:
+                    acc.grad_snrs_lag2.append(float(np.clip(dot_g_lag2 / denom_l2, -1.0, 1.0)))
+                denom_mom = math.sqrt(max(g_sq, 0.0) * max(prev2_dw_sq, 0.0))
+                if denom_mom > _EPS:
+                    # Sign matches dL/d(1mbeta1): if <g_{t+1}, dw_{t-1}> > 0 (overshoot), larger 1mbeta1 helps (<0).
+                    acc.mom_hypergrads.append(float(np.clip(-dot_g_prev2_dw / denom_mom, -1.0, 1.0)))
+
+            # Window start captures g_{t0} and w_{t0+1} (current p after opt.step());
+            # window end computes path efficiency and unbiased window hypergrad on dW = w_{t0+W} - w_{t0},
+            # and noise-decoupled rho_W on dW_clean = w_{t0+W} - w_{t0+1}, then frees buffers immediately.
+            if win_is_start and not acc.nonfinite_grad:
+                acc.win_start_grad = [g.clone() if g is not None else None for g in cur_grads]
+                acc.win_after_start_weights = [p.detach().clone() for p in acc.params]
+            if win_is_end:
+                dW_norm = math.sqrt(max(win_dW_sq, 0.0))
+                if acc.win_path_len > _EPS:
+                    acc.path_effs.append(float(np.clip(dW_norm / acc.win_path_len, 0.0, 1.0)))
+                denom_wh = math.sqrt(max(win_g_sq, 0.0) * max(win_dW_sq, 0.0))
+                if denom_wh > _EPS and not acc.nonfinite_grad:
+                    acc.win_hypergrads.append(float(np.clip(win_dot_g_dW / denom_wh, -1.0, 1.0)))
+                    acc.win_lr_hg_raws.append(
+                        float(win_dot_g_dWc if acc.win_after_start_weights is not None else win_dot_g_dW)
+                    )
+                denom_wov = -win_dot_g0_dWc
+                if denom_wov > 1e-18 and not acc.nonfinite_grad:
+                    rho_w = (win_dot_g_dWc - win_dot_g0_dWc) / denom_wov
+                    acc.win_overshoots.append(float(np.clip(rho_w, -5.0, 20.0)))
+                acc.win_active = False
+                acc.win_start_step = None
+                acc.win_start_weights = None
+                acc.win_after_start_weights = None
+                acc.win_start_grad = None
+                acc.win_path_len = 0.0
+
+            # Rotate lag-2 buffers from previous pair snapshot.
+            if acc.prev_step == step - 1 and acc.prev_grad is not None:
+                acc.prev2_grad = acc.prev_grad
+                acc.prev2_delta = acc.prev_delta
+                acc.prev2_step = acc.prev_step
+            elif acc.prev2_step is not None and step - acc.prev2_step > 2:
+                acc.prev2_grad = None
+                acc.prev2_delta = None
+                acc.prev2_step = None
 
             # Rotate transient buffers.
             if want_snapshot and has_update and not acc.nonfinite_update and cur_deltas is not None:
@@ -546,8 +991,10 @@ class TelemetryTracker:
         self,
         diverged: bool | None = None,
         divergence_reason: str | None = None,
+        *,
+        early_pruned: bool = False,
     ) -> TrialTelemetry:
-        """Compute summary telemetry, per-group stability margins, and diagnostics."""
+        """Compute summary telemetry, per-group stability margins, and rich diagnostics."""
         is_div = bool(self._diverged or (diverged is True))
         div_step = self._divergence_step
         if is_div and div_step is None:
@@ -563,10 +1010,33 @@ class TelemetryTracker:
                 idxs = np.linspace(0, len(self._loss_all) - 1, self.max_curve_points).round().astype(int)
                 loss_curve = [self._loss_all[i] for i in sorted(set(idxs.tolist()))]
 
+        steps_arr = np.array([s for s, _ in self._loss_all], dtype=np.float64)
         vals = np.array([v for _, v in self._loss_all], dtype=np.float64)
         loss_init = float(vals[0]) if len(vals) > 0 else float("nan")
         loss_best = float(np.min(vals)) if len(vals) > 0 else float("nan")
         loss_final = float(vals[-1]) if len(vals) > 0 else float("nan")
+        if len(vals) > 0:
+            tail_n = max(1, int(math.ceil(0.15 * len(vals))))
+            loss_tail_mean = float(np.mean(vals[-tail_n:]))
+        else:
+            loss_tail_mean = float("nan")
+
+        loss_slope_early = 0.0
+        loss_slope_late = 0.0
+        loss_curvature = 0.0
+        loss_auc_norm = 1.0
+        if len(vals) >= 4:
+            mid = len(vals) // 2
+            loss_slope_early = _log_slope(steps_arr[:mid], vals[:mid])
+            loss_slope_late = _log_slope(steps_arr[mid:], vals[mid:])
+            loss_curvature = loss_slope_late - loss_slope_early
+        if len(vals) >= 2 and math.isfinite(loss_init) and abs(loss_init) > 1e-12:
+            if loss_init > 0.0:
+                loss_auc_norm = float(np.clip(float(np.mean(vals)) / loss_init, 0.0, 5.0))
+            else:
+                loss_auc_norm = float(
+                    np.clip(float(np.mean(vals) - loss_init) / max(abs(loss_init), 1e-12) + 1.0, 0.0, 5.0)
+                )
 
         osc_rate = 0.0
         tv_excess = 0.0
@@ -608,9 +1078,13 @@ class TelemetryTracker:
             and (loss_best > loss_init + 0.05 * max(abs(loss_init), 1e-12))
         )
 
+        total_descent = sum(max(acc.descent_sum, 0.0) for acc in self._groups)
         groups_out: dict[str, GroupDiagnostics] = {}
         blame_groups: list[str] = []
         max_group_instab = 0.0
+        active_log_u2w: list[float] = []
+        prog_shares: list[float] = []
+        snr_means: list[float] = []
 
         for acc in self._groups:
             g_init = acc.grad_norms[0] if acc.grad_norms else 0.0
@@ -618,6 +1092,8 @@ class TelemetryTracker:
             g_final = acc.grad_norms[-1] if acc.grad_norms else 0.0
             g_max = max(acc.grad_norms) if acc.grad_norms else 0.0
             g_growth = g_max / max(g_init, 1e-8) if g_init > 0.0 else 1.0
+            g_norm_mean = float(np.mean(acc.grad_norms)) if acc.grad_norms else 0.0
+            g_norm_cv = float(np.std(acc.grad_norms) / max(g_norm_mean, 1e-12)) if len(acc.grad_norms) >= 2 else 0.0
 
             p_init = acc.param_norms[0] if acc.param_norms else 0.0
             p_final = acc.param_norms[-1] if acc.param_norms else 0.0
@@ -626,6 +1102,14 @@ class TelemetryTracker:
             u_mean = float(np.mean(acc.update_norms)) if acc.update_norms else 0.0
             u2w_med = float(np.median(acc.u2w_ratios)) if acc.u2w_ratios else 0.0
             u2w_max = float(np.max(acc.u2w_ratios)) if acc.u2w_ratios else 0.0
+            if acc.u2w_ratios:
+                hu = max(1, len(acc.u2w_ratios) // 2)
+                u2w_early = float(np.median(acc.u2w_ratios[:hu]))
+                u2w_late = float(np.median(acc.u2w_ratios[hu:])) if len(acc.u2w_ratios) > 1 else u2w_early
+            else:
+                u2w_early = u2w_late = 0.0
+            if u2w_med > 1e-12:
+                active_log_u2w.append(math.log(u2w_med))
 
             n_pairs = len(acc.hypergrad_aligns)
             if n_pairs > 0:
@@ -639,6 +1123,41 @@ class TelemetryTracker:
 
             ov_med = float(np.median(acc.overshoots)) if acc.overshoots else 0.0
             snr_mean = float(np.mean(acc.grad_snrs)) if acc.grad_snrs else 0.0
+            snr_lag2 = float(np.mean(acc.grad_snrs_lag2)) if acc.grad_snrs_lag2 else 0.0
+            if acc.grad_snrs:
+                snr_means.append(snr_mean)
+
+            rad_mean = float(np.mean(acc.radial_update_cos)) if acc.radial_update_cos else 0.0
+            if acc.radial_update_cos:
+                hr = max(1, len(acc.radial_update_cos) // 2)
+                rad_late = float(np.mean(acc.radial_update_cos[hr:])) if len(acc.radial_update_cos) > 1 else rad_mean
+            else:
+                rad_late = 0.0
+            ug_mean = float(np.mean(acc.update_grad_cos)) if acc.update_grad_cos else 0.0
+
+            if acc.path_effs:
+                pe_mean = float(np.mean(acc.path_effs))
+                hp = max(1, len(acc.path_effs) // 2)
+                pe_early = float(np.mean(acc.path_effs[:hp]))
+                pe_late = float(np.mean(acc.path_effs[hp:])) if len(acc.path_effs) > 1 else pe_early
+            else:
+                pe_mean = pe_early = pe_late = 0.0
+
+            if acc.win_hypergrads:
+                wh_mean = float(np.mean(acc.win_hypergrads))
+                hw = max(1, len(acc.win_hypergrads) // 2)
+                wh_early = float(np.mean(acc.win_hypergrads[:hw]))
+                wh_late = float(np.mean(acc.win_hypergrads[hw:])) if len(acc.win_hypergrads) > 1 else wh_early
+            else:
+                wh_mean = wh_early = wh_late = 0.0
+
+            wov_med = float(np.median(acc.win_overshoots)) if acc.win_overshoots else 0.0
+            prog_share = (
+                max(acc.descent_sum, 0.0) / total_descent
+                if total_descent > 1e-18
+                else (1.0 / float(max(len(self._groups), 1)))
+            )
+            prog_shares.append(prog_share)
 
             corr = 0.0
             if len(acc.pair_losses) >= 3 and len(acc.pair_losses) == len(acc.hypergrad_aligns):
@@ -647,9 +1166,6 @@ class TelemetryTracker:
                 if np.std(a_arr) > 1e-8 and np.std(l_arr) > 1e-12:
                     corr = float(np.corrcoef(a_arr, l_arr)[0, 1])
 
-            # Continuous per-group stability margin: negative iff this group genuinely misbehaved.
-            # Gate norm/step explosion heuristics on actual loss growth or divergence so large
-            # productive moves (e.g., Rosenbrock moving across the valley) are not falsely blamed.
             g_nonfinite = acc.nonfinite_grad or acc.nonfinite_param or acc.nonfinite_update
             group_exploded = bool(acc.exploded and loss_grew)
             g_instab = 0.0
@@ -677,6 +1193,23 @@ class TelemetryTracker:
 
             max_group_instab = max(max_group_instab, g_instab)
 
+            loss_scale = (
+                max(abs(loss_init - loss_best), 1e-4)
+                if (math.isfinite(loss_init) and math.isfinite(loss_best))
+                else 1.0
+            )
+            lr_hg_raw = (
+                float(np.clip(float(np.median(acc.lr_hg_raws)) / loss_scale, -50.0, 50.0)) if acc.lr_hg_raws else 0.0
+            )
+            win_lr_hg_raw = (
+                float(np.clip(float(np.median(acc.win_lr_hg_raws)) / loss_scale, -50.0, 50.0))
+                if acc.win_lr_hg_raws
+                else 0.0
+            )
+            wd_hg = float(np.mean(acc.wd_hypergrads)) if acc.wd_hypergrads else 0.0
+            mom_hg = float(np.mean(acc.mom_hypergrads)) if acc.mom_hypergrads else 0.0
+            u2w_rms_med = float(np.median(acc.u2w_rms_ratios)) if acc.u2w_rms_ratios else u2w_med
+
             gd = GroupDiagnostics(
                 name=acc.name,
                 grad_norm_init=_safe_float(g_init),
@@ -702,22 +1235,70 @@ class TelemetryTracker:
                 exploded=group_exploded,
                 group_stability_margin=_safe_float(g_margin, 1.5),
                 n_pairs=n_pairs,
+                param_rms_init=_safe_float(acc.param_rms_init),
+                param_rms_final=_safe_float(acc.param_rms_final),
+                param_std_final=_safe_float(acc.param_std_final),
+                param_mean_abs_final=_safe_float(acc.param_mean_abs_final),
+                param_rms_spread=_safe_float(acc.param_rms_spread, 1.0),
+                grad_rms_mean=_safe_float(float(np.mean(acc.grad_rms_vals)) if acc.grad_rms_vals else 0.0),
+                grad_std_mean=_safe_float(float(np.mean(acc.grad_std_vals)) if acc.grad_std_vals else 0.0),
+                grad_norm_cv=_safe_float(g_norm_cv),
+                grad_snr_lag2=_safe_float(snr_lag2),
+                update_to_weight_early=_safe_float(u2w_early),
+                update_to_weight_late=_safe_float(u2w_late),
+                radial_update_cos_mean=_safe_float(rad_mean),
+                radial_update_cos_late=_safe_float(rad_late),
+                update_grad_cos_mean=_safe_float(ug_mean),
+                path_efficiency_mean=_safe_float(pe_mean),
+                path_efficiency_early=_safe_float(pe_early),
+                path_efficiency_late=_safe_float(pe_late),
+                window_hypergrad_mean=_safe_float(wh_mean),
+                window_hypergrad_early=_safe_float(wh_early),
+                window_hypergrad_late=_safe_float(wh_late),
+                window_overshoot_rho=_safe_float(wov_med),
+                progress_share=_safe_float(prog_share),
+                lr_hypergrad_raw=_safe_float(lr_hg_raw),
+                window_lr_hypergrad_raw=_safe_float(win_lr_hg_raw),
+                wd_hypergrad_cos=_safe_float(wd_hg),
+                mom_hypergrad_cos=_safe_float(mom_hg),
+                u2w_rms_median=_safe_float(u2w_rms_med),
             )
             gd.recompute_diagnostic()
             groups_out[acc.name] = gd
 
-        instability_index = float(np.clip(0.45 * osc_rate + 0.15 * tv_excess + 0.5 * loss_spike + 0.5 * max_group_instab, 0.0, 4.0))
+        u2w_log_spread = float(max(active_log_u2w) - min(active_log_u2w)) if len(active_log_u2w) >= 2 else 0.0
+        if len(prog_shares) >= 2 and total_descent > 1e-18:
+            ps_arr = np.asarray(prog_shares, dtype=np.float64)
+            ps_arr = ps_arr / max(float(ps_arr.sum()), 1e-12)
+            ent = -float(np.sum(np.where(ps_arr > 1e-12, ps_arr * np.log(np.maximum(ps_arr, 1e-12)), 0.0)))
+            progress_entropy = float(np.clip(ent / math.log(float(len(prog_shares))), 0.0, 1.0))
+        else:
+            progress_entropy = 1.0
+        avg_snr = float(np.mean(snr_means)) if snr_means else 1.0
+        is_stochastic = bool((snr_means and avg_snr < 0.75) or osc_rate > 0.15)
+
+        instability_index = float(
+            np.clip(0.45 * osc_rate + 0.15 * tv_excess + 0.5 * loss_spike + 0.5 * max_group_instab, 0.0, 4.0)
+        )
 
         if is_div:
             t_c = max(div_step if div_step is not None else 1, 1)
             stability_margin = float(-(1.0 + math.log(max(self.max_steps, 1) / min(t_c, max(self.max_steps, 1)))))
-            # If loss blew up without attributing to a specific group, blame highest-growth group.
             if not blame_groups and groups_out:
                 worst = max(
                     groups_out.values(),
-                    key=lambda g: (g.nonfinite_grad or g.nonfinite_param or g.nonfinite_update, g.exploded, g.update_to_weight_max, g.grad_growth_ratio),
+                    key=lambda g: (
+                        g.nonfinite_grad or g.nonfinite_param or g.nonfinite_update,
+                        g.exploded,
+                        g.update_to_weight_max,
+                        g.grad_growth_ratio,
+                    ),
                 )
-                if worst.update_to_weight_max > 0.1 or worst.grad_growth_ratio > 5.0 or worst.hypergrad_alignment_mean > 0.1:
+                if (
+                    worst.update_to_weight_max > 0.1
+                    or worst.grad_growth_ratio > 5.0
+                    or worst.hypergrad_alignment_mean > 0.1
+                ):
                     blame_groups.append(worst.name)
         elif made_progress:
             stability_margin = float(np.clip(1.5 - instability_index, 0.25, 2.0))
@@ -750,4 +1331,107 @@ class TelemetryTracker:
             stalled=stalled,
             groups=groups_out,
             global_diagnostic=global_diag,
+            loss_tail_mean=loss_tail_mean,
+            loss_slope_early=loss_slope_early,
+            loss_slope_late=loss_slope_late,
+            loss_curvature=loss_curvature,
+            loss_auc_norm=loss_auc_norm,
+            u2w_log_spread=u2w_log_spread,
+            progress_entropy=progress_entropy,
+            is_stochastic=is_stochastic,
+            early_pruned=bool(early_pruned),
         )
+
+
+class OnlinePruner:
+    """In-flight early-abort controller for catastrophic blowups and dominated flat trajectories."""
+
+    def __init__(
+        self,
+        max_steps: int,
+        reference_curves: Sequence[Sequence[tuple[int, float]]] | None = None,
+        *,
+        explosion_ratio: float = 3.0,
+        explosion_patience: int = 3,
+        iqr_mult: float = 3.5,
+        min_ref_curves: int = 6,
+    ) -> None:
+        self.max_steps = max(int(max_steps), 1)
+        self.explosion_ratio = float(explosion_ratio)
+        self.explosion_patience = max(1, int(explosion_patience))
+        self.iqr_mult = float(iqr_mult)
+        self.min_ref_curves = max(2, int(min_ref_curves))
+        self.ref_curves: list[list[tuple[int, float]]] = [
+            [(int(s), float(v)) for s, v in c if math.isfinite(v)] for c in (reference_curves or []) if c
+        ]
+        self._loss_init: float | None = None
+        self._history: list[tuple[int, float]] = []
+        self._consec_exploded = 0
+        self.reason: str | None = None
+
+    def reset_trial(self) -> None:
+        self._loss_init = None
+        self._history = []
+        self._consec_exploded = 0
+        self.reason = None
+
+    def add_reference_curve(self, curve: Sequence[tuple[int, float]]) -> None:
+        clean = [(int(s), float(v)) for s, v in curve if math.isfinite(v)]
+        if len(clean) >= 3:
+            self.ref_curves.append(clean)
+
+    def _ref_losses_at(self, step: int) -> list[float]:
+        out: list[float] = []
+        for curve in self.ref_curves:
+            # Interpolate or take nearest point up to step.
+            le = [v for s, v in curve if s <= step]
+            if le:
+                out.append(float(le[-1]))
+        return out
+
+    def check(self, step: int, loss_val: float, *, has_nonfinite: bool = False) -> tuple[bool, str | None]:
+        """Return (should_prune, reason) at the current training step."""
+        if has_nonfinite or not math.isfinite(loss_val):
+            self.reason = "nonfinite"
+            return True, self.reason
+
+        lf = float(loss_val)
+        if self._loss_init is None:
+            self._loss_init = lf
+        self._history.append((int(step), lf))
+
+        smooth_n = min(3, len(self._history))
+        smooth_loss = float(np.median([v for _, v in self._history[-smooth_n:]]))
+
+        # Guarded sustained explosion check (protects single-step transient spikes like Rosenbrock).
+        min_exp_step = max(3, int(round(0.05 * self.max_steps)))
+        if (
+            self._loss_init is not None
+            and self._loss_init > 0.0
+            and step >= min_exp_step
+            and smooth_loss > self.explosion_ratio * max(abs(self._loss_init), 1e-12)
+        ):
+            self._consec_exploded += 1
+            if self._consec_exploded >= self.explosion_patience:
+                self.reason = "sustained_explosion"
+                return True, self.reason
+        else:
+            self._consec_exploded = 0
+
+        # Statistical dominance pruning when enough completed reference curves exist.
+        min_dom_step = max(8, int(round(0.15 * self.max_steps)))
+        if step >= min_dom_step and len(self.ref_curves) >= self.min_ref_curves and len(self._history) >= 6:
+            ref_vals = self._ref_losses_at(step)
+            if len(ref_vals) >= self.min_ref_curves:
+                q25, q50, q75 = np.percentile(ref_vals, [25.0, 50.0, 75.0])
+                iqr = max(float(q75 - q25), abs(float(q50)) * 0.05, 1e-6)
+                if smooth_loss > float(q50) + self.iqr_mult * iqr:
+                    tail = self._history[-max(4, len(self._history) // 2) :]
+                    s_arr = np.array([p[0] for p in tail], dtype=np.float64)
+                    v_arr = np.array([p[1] for p in tail], dtype=np.float64)
+                    slope_late = _log_slope(s_arr, v_arr)
+                    if slope_late >= -0.01:
+                        self.reason = "dominated_stalled"
+                        return True, self.reason
+
+        return False, None
