@@ -82,6 +82,10 @@ class Task(ABC):
         """Allocate fresh mutable state for ``n`` replicas."""
         return TaskState()
 
+    def effective_steps(self, steps: int) -> int:
+        """Return effective optimization step budget for this template (overridden by step-scaling tasks)."""
+        return int(steps)
+
     def sample_batch(self, step: int, gen: torch.Generator) -> Any:
         """Sample a single shared batch (deterministic tasks return ``None``)."""
         return None

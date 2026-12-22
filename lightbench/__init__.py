@@ -21,6 +21,14 @@ from lightbench.hpo import (  # noqa: E402
     evaluate_probe,
     resolve_hpo,
 )
+from lightbench.modifiers import (  # noqa: E402
+    ClipSpec,
+    EMASpec,
+    available_clips,
+    available_emas,
+    resolve_clip,
+    resolve_ema,
+)
 from lightbench.optim import OptimizerSpec, normalize_storage, resolve_optimizer, storage_kwargs  # noqa: E402
 from lightbench.precision import (  # noqa: E402
     PrecisionSpec,
@@ -64,6 +72,8 @@ __all__ = [
     "Candidate",
     "CellKey",
     "CellSummary",
+    "ClipSpec",
+    "EMASpec",
     "FixedHPO",
     "HPO",
     "HPOConfig",
@@ -89,6 +99,8 @@ __all__ = [
     "TrialResult",
     "ZoomedSHAHPO",
     "available",
+    "available_clips",
+    "available_emas",
     "available_precisions",
     "available_schedules",
     "cell_bracket",
@@ -100,7 +112,9 @@ __all__ = [
     "grid",
     "normalize_storage",
     "register",
+    "resolve_clip",
     "resolve_dtype",
+    "resolve_ema",
     "resolve_hpo",
     "resolve_optimizer",
     "resolve_precision",

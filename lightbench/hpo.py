@@ -12,6 +12,7 @@ from typing import Any
 import torch
 from torch import Tensor, nn
 
+from lightbench.modifiers import ClipSpec, EMASpec, resolve_clip, resolve_ema
 from lightbench.optim import OptimizerSpec
 from lightbench.precision import PrecisionSpec, resolve_precision
 from lightbench.schedule import ScheduleSpec, resolve_schedule
@@ -179,29 +180,43 @@ class TrialEvaluator:
         precision: PrecisionSpec,
         *,
         schedule: ScheduleSpec | None = None,
+        clip: ClipSpec | str | None = None,
+        ema: EMASpec | str | None = None,
         steps: int,
         weight_decay: float = 0.0,
         data_seed: int = 0,
         check_every: int = 32,
         max_step_evals: int | None = None,
+        confirm_stochastic: bool = True,
+        max_trial_seconds: float | None = None,
     ) -> None:
         self.opt_spec = opt_spec
         self.template = template
         self.precision = precision
         self.schedule = resolve_schedule(schedule) if schedule is not None else resolve_schedule("constant")
-        self.steps = int(steps)
+        self.clip = resolve_clip(clip) if clip is not None else resolve_clip("none")
+        self.ema = resolve_ema(ema) if ema is not None else resolve_ema("none")
+        self.steps = max(1, int(template.effective_steps(int(steps))))
         self.weight_decay = float(weight_decay)
         self.data_seed = int(data_seed)
-        self.check_every = max(1, min(int(check_every), self.steps))
+        eff_ce = int(check_every)
+        if self.template.meta.stochastic and self.steps >= 2:
+            eff_ce = min(eff_ce, max(1, self.steps // 4))
+        self.check_every = max(1, min(eff_ce, self.steps))
         self.max_step_evals = int(max_step_evals) if max_step_evals is not None else None
+        self.confirm_stochastic = bool(confirm_stochastic)
+        self.max_trial_seconds = float(max_trial_seconds) if max_trial_seconds is not None else None
 
         self.total_step_evals = 0
         self.configs_tried = 0
+        self.configs_solved = 0
         self.solved = False
         self.best_metric = math.inf
         self.best_hparams: dict[str, float] = {}
         self.history: list[TrialResult] = []
         self._run_counter = 0
+        self._confirm_attempts = 0
+        self._start_time = time.perf_counter()
 
     @property
     def remaining_step_evals(self) -> int | None:
@@ -288,6 +303,8 @@ class TrialEvaluator:
         n_cfg = len(configs)
         if n_cfg == 0 or (self.max_step_evals is not None and self.total_step_evals >= self.max_step_evals):
             return []
+        if self.max_trial_seconds is not None and (time.perf_counter() - self._start_time) >= self.max_trial_seconds:
+            return []
 
         self._run_counter += 1
         rung_set = set(rungs)
@@ -303,6 +320,15 @@ class TrialEvaluator:
         prev_rung_best = [init_m] * n_cfg
         steps_per_cfg = [0] * n_cfg
         streak = [0] * n_cfg
+        confirmed_solved_ids: set[int] = set()
+        rejected_confirm_ids: set[int] = set()
+
+        use_ema = self.ema.name != "none"
+        swa_start = int(steps * self.ema.swa_start_frac) if self.ema.swa_start_frac is not None else 0
+        ema_shadow: list[list[Tensor]] | None = (
+            [[torch.zeros_like(p, dtype=torch.float32) for p in replicas[i]] for i in range(n_cfg)] if use_ema else None
+        )
+        ema_counts: list[int] | None = [0] * n_cfg if use_ema else None
 
         state = self.template.new_state(n_cfg, steps=steps)
         data_gen = make_cpu_generator(self.data_seed, salt=999)
@@ -375,9 +401,31 @@ class TrialEvaluator:
                 for pos in range(len(active_ids)):
                     if pos not in keep_set:
                         opts_list[active_ids[pos]] = None
+            if ema_shadow is not None:
+                for pos in range(len(active_ids)):
+                    if pos not in keep_set:
+                        ema_shadow[active_ids[pos]] = []
             keep_idx = torch.tensor(keep_positions, dtype=torch.long, device=self.template.device)
             state.compact(keep_idx)
             active_ids = [active_ids[p] for p in keep_positions]
+
+        def _update_ema(step: int) -> None:
+            if ema_shadow is None or ema_counts is None:
+                return
+            beta = self.ema.beta
+            with torch.no_grad():
+                if beta > 0.0:
+                    one_m = 1.0 - beta
+                    for idx in active_ids:
+                        ema_counts[idx] += 1
+                        for s_t, p in zip(ema_shadow[idx], replicas[idx]):
+                            s_t.mul_(beta).add_(p.detach().float(), alpha=one_m)
+                elif self.ema.swa_start_frac is not None and step >= swa_start:
+                    for idx in active_ids:
+                        ema_counts[idx] += 1
+                        inv_n = 1.0 / float(ema_counts[idx])
+                        for s_t, p in zip(ema_shadow[idx], replicas[idx]):
+                            s_t.add_(p.detach().float() - s_t, alpha=inv_n)
 
         def _step_multi(batch: Any, step: int) -> None:
             assert opt_single is not None
@@ -387,6 +435,9 @@ class TrialEvaluator:
             losses = self.template.loss_batch(fwd_params, batch, step, state)
             opt_single.zero_grad()
             losses.sum().backward()
+            if self.clip.fn is not None:
+                for idx in active_ids:
+                    self.clip.fn(replicas[idx])
             if self.precision.grad_quant is not None:
                 for idx in active_ids:
                     self._quantize_grads(replicas[idx], qgen)
@@ -414,6 +465,8 @@ class TrialEvaluator:
                 if o is None or not math.isfinite(float(losses_cpu[pos].item())):
                     alive[pos] = False
                     continue
+                if self.clip.fn is not None:
+                    self.clip.fn(replicas[idx])
                 if self.precision.grad_quant is not None:
                     self._quantize_grads(replicas[idx], qgen)
                 _toggle_opt_mode(o, "train")
@@ -467,6 +520,8 @@ class TrialEvaluator:
                     loss = self.template.loss_batch(fwd, _batch, _step, _ls)[0]
                     if torch.isfinite(loss):
                         loss.backward()
+                        if self.clip.fn is not None:
+                            self.clip.fn(_params)
                         if self.precision.grad_quant is not None:
                             self._quantize_grads(_params, qgen)
                     return loss
@@ -501,7 +556,17 @@ class TrialEvaluator:
                         alive[pos] = False
             return alive
 
-        def _evaluate(step_num: int) -> tuple[bool, list[bool]]:
+        def _eval_tensor(idx: int, k: int) -> Tensor:
+            p = replicas[idx][k]
+            if ema_shadow is None or ema_counts is None or ema_counts[idx] == 0:
+                return p
+            s_t = ema_shadow[idx][k]
+            if self.ema.beta > 0.0:
+                bias_corr = 1.0 - (self.ema.beta ** ema_counts[idx])
+                return s_t.div(bias_corr).to(dtype=p.dtype)
+            return s_t.to(dtype=p.dtype)
+
+        def _evaluate(step_num: int) -> tuple[list[int], list[bool]]:
             if opt_single is not None:
                 _toggle_opt_mode(opt_single, "eval")
             elif opts_list is not None:
@@ -512,14 +577,16 @@ class TrialEvaluator:
 
             n_params = len(replicas[active_ids[0]])
             with torch.no_grad():
-                stacked = tuple(torch.stack([replicas[idx][k] for idx in active_ids], dim=0) for k in range(n_params))
+                stacked = tuple(
+                    torch.stack([_eval_tensor(idx, k) for idx in active_ids], dim=0) for k in range(n_params)
+                )
                 fwd = self._prepare_forward_params(stacked, qgen)
                 metrics = (
                     self.template.metric_batch(fwd, step_num, state).detach().to(dtype=torch.float64, device="cpu")
                 )
 
             alive = [True] * len(active_ids)
-            solved_now = False
+            passed: list[tuple[float, int]] = []
             for pos, idx in enumerate(active_ids):
                 m = float(metrics[pos].item())
                 if not math.isfinite(m) or m > diverge_cap:
@@ -530,14 +597,15 @@ class TrialEvaluator:
                     streak[idx] += 1
                     if streak[idx] >= confirm_needed:
                         best_metrics[idx] = min(best_metrics[idx], m)
-                        solved_now = True
+                        passed.append((m, idx))
                 else:
                     streak[idx] = 0
                 best_metrics[idx] = min(best_metrics[idx], m)
 
             if opt_single is not None:
                 _toggle_opt_mode(opt_single, "train")
-            return solved_now, alive
+            passed.sort(key=lambda item: item[0])
+            return [idx for _m, idx in passed], alive
 
         solved_here = False
         for step in range(steps):
@@ -548,6 +616,12 @@ class TrialEvaluator:
                 self.max_step_evals is not None
                 and self.total_step_evals > 0
                 and self.total_step_evals + n_active > self.max_step_evals
+            ):
+                break
+            if (
+                self.max_trial_seconds is not None
+                and self.total_step_evals > 0
+                and (time.perf_counter() - self._start_time) >= self.max_trial_seconds
             ):
                 break
             step_num = step + 1
@@ -572,14 +646,54 @@ class TrialEvaluator:
                     break
                 _compact(keep)
 
+            if use_ema:
+                _update_ema(step)
+
             is_check = (step_num % check_every == 0) or (step_num in rung_set)
             if not is_check:
                 continue
 
-            solved_now, eval_alive = _evaluate(step_num)
-            if solved_now:
-                solved_here = True
-                break
+            passed_ids, eval_alive = _evaluate(step_num)
+            if passed_ids:
+                if not (self.confirm_stochastic and self.template.meta.stochastic):
+                    solved_here = True
+                    break
+                for idx in passed_ids:
+                    if idx in rejected_confirm_ids or self._confirm_attempts >= 4:
+                        continue
+                    self._confirm_attempts += 1
+                    confirm_tpl = self.template.task.build_template(
+                        self.template.difficulty,
+                        self.template.device,
+                        self.template.dtype,
+                        seed=self.template.seed + 100_003,
+                    )
+                    confirm_ev = TrialEvaluator(
+                        self.opt_spec,
+                        confirm_tpl,
+                        self.precision,
+                        schedule=self.schedule,
+                        clip=self.clip,
+                        ema=self.ema,
+                        steps=self.steps,
+                        weight_decay=self.weight_decay,
+                        data_seed=self.data_seed + 100_003,
+                        check_every=self.check_every,
+                        max_step_evals=None,
+                        confirm_stochastic=False,
+                        max_trial_seconds=self.max_trial_seconds,
+                    )
+                    confirm_ev.evaluate([configs[idx]], max_steps=steps)
+                    self.total_step_evals += confirm_ev.total_step_evals
+                    if confirm_ev.solved:
+                        confirmed_solved_ids.add(idx)
+                        best_metrics[idx] = confirm_ev.best_metric
+                        solved_here = True
+                        break
+                    rejected_confirm_ids.add(idx)
+                    streak[idx] = 0
+                if solved_here:
+                    break
 
             keep = [p for p, ok in enumerate(eval_alive) if ok]
             if not keep:
@@ -605,10 +719,17 @@ class TrialEvaluator:
                     _compact(keep_rung)
 
         results: list[TrialResult] = []
+        require_confirm = self.confirm_stochastic and self.template.meta.stochastic
         for i in range(n_cfg):
             bm = best_metrics[i]
             prog = _progress(self.template.init_metric, bm, target)
-            is_sol = math.isfinite(bm) and bm <= target and streak[i] >= confirm_needed
+            is_sol = (
+                (i in confirmed_solved_ids)
+                if require_confirm
+                else (math.isfinite(bm) and bm <= target and streak[i] >= confirm_needed)
+            )
+            if is_sol:
+                self.configs_solved += 1
             tr = TrialResult(
                 config=dict(configs[i]),
                 best_metric=bm,
@@ -961,10 +1082,14 @@ def evaluate_probe(
     hpo: HPO | HPOConfig | str | None = None,
     precision: PrecisionSpec | str | torch.dtype | None = None,
     schedule: ScheduleSpec | str | None = None,
+    clip: ClipSpec | str | None = None,
+    ema: EMASpec | str | None = None,
     warm_starts: Sequence[dict[str, float]] = (),
     weight_decay: float = 0.0,
     check_every: int = 32,
     seed: int = 0,
+    confirm_stochastic: bool = True,
+    max_trial_seconds: float | None = None,
 ) -> ProbeRecord:
     """Evaluate ``candidate`` (or ``OptimizerSpec``) on ``template`` via ``TrialEvaluator``."""
     if isinstance(candidate, Candidate):
@@ -972,6 +1097,8 @@ def evaluate_probe(
         hpo_obj = resolve_hpo(hpo) if hpo is not None else candidate.hpo
         prec_obj = resolve_precision(precision) if precision is not None else candidate.precision
         sched_obj = resolve_schedule(schedule) if schedule is not None else resolve_schedule(candidate.schedule)
+        clip_obj = resolve_clip(clip) if clip is not None else resolve_clip(candidate.clip)
+        ema_obj = resolve_ema(ema) if ema is not None else resolve_ema(candidate.ema)
         cand_name = candidate.name
         axes = dict(candidate.axes)
     else:
@@ -979,6 +1106,8 @@ def evaluate_probe(
         hpo_obj = resolve_hpo(hpo if hpo is not None else HPOConfig())
         prec_obj = resolve_precision(precision if precision is not None else template.dtype)
         sched_obj = resolve_schedule(schedule) if schedule is not None else resolve_schedule("constant")
+        clip_obj = resolve_clip(clip) if clip is not None else resolve_clip("none")
+        ema_obj = resolve_ema(ema) if ema is not None else resolve_ema("none")
         cand_name = opt_spec.name
         axes = {
             "optimizer": opt_spec.name,
@@ -986,10 +1115,13 @@ def evaluate_probe(
             "precision": prec_obj.name,
             "storage": opt_spec.storage,
             "schedule": sched_obj.name,
+            "clip": clip_obj.name,
+            "ema": ema_obj.name,
         }
 
+    eff_steps = max(1, int(template.effective_steps(int(steps))))
     eff_check = hpo.check_every if isinstance(hpo, HPOConfig) else check_every
-    max_evals = int(round(hpo_obj.budget * steps)) if hpo_obj.budget is not None else None
+    max_evals = int(round(hpo_obj.budget * eff_steps)) if hpo_obj.budget is not None else None
     space = opt_spec.active_space(template.init_params)
 
     t0 = time.perf_counter()
@@ -998,11 +1130,15 @@ def evaluate_probe(
         template,
         prec_obj,
         schedule=sched_obj,
+        clip=clip_obj,
+        ema=ema_obj,
         steps=steps,
         weight_decay=weight_decay,
         data_seed=seed,
         check_every=eff_check,
         max_step_evals=max_evals,
+        confirm_stochastic=confirm_stochastic,
+        max_trial_seconds=max_trial_seconds,
     )
     hpo_obj.search(evaluator, space, warm_starts=warm_starts, seed=seed)
     wall = time.perf_counter() - t0
@@ -1024,10 +1160,11 @@ def evaluate_probe(
         init_metric=template.init_metric,
         target_metric=template.target_metric,
         steps_used=steps_used,
-        steps_budget=int(steps),
+        steps_budget=eff_steps,
         step_evals=evaluator.total_step_evals,
         configs_tried=evaluator.configs_tried,
         wall_seconds=wall,
         hparams=dict(evaluator.best_hparams),
         weight_decay=weight_decay,
+        configs_solved=evaluator.configs_solved,
     )

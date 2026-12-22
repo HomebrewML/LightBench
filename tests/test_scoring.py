@@ -22,6 +22,10 @@ def _probe(
     hpo: str = "zoom_sha",
     storage: str = "float32",
     schedule: str = "constant",
+    clip: str = "none",
+    ema: str = "none",
+    configs_tried: int = 4,
+    configs_solved: int = 1,
     tags: tuple[str, ...] = ("convex",),
 ) -> ProbeRecord:
     return ProbeRecord(
@@ -32,6 +36,8 @@ def _probe(
             "precision": precision,
             "storage": storage,
             "schedule": schedule,
+            "clip": clip,
+            "ema": ema,
         },
         task=task,
         family=family,
@@ -47,9 +53,10 @@ def _probe(
         steps_used=100,
         steps_budget=200,
         step_evals=500,
-        configs_tried=4,
+        configs_tried=configs_tried,
         wall_seconds=0.1,
         hparams={"lr": 0.01},
+        configs_solved=configs_solved if solved else 0,
     )
 
 
@@ -182,3 +189,46 @@ def test_schedule_axis_filter_group_and_jsonl(tmp_path: Path) -> None:
     assert loaded.filter(schedules=["cosine"]).candidates == ("AdamW@cosine",)
     by_sched = loaded.aggregate(group_by="schedule", n_boot=0)
     assert {r.group for r in by_sched} == {"constant", "cosine"}
+
+
+def test_clip_ema_axes_hp_solve_rate_and_jsonl(tmp_path: Path) -> None:
+    p = tmp_path / "mods.jsonl"
+    res = BenchmarkResult(
+        [
+            _probe(
+                "AdamW[clip:none,ema:none]",
+                "t1",
+                "f1",
+                "float32",
+                0.3,
+                True,
+                clip="none",
+                ema="none",
+                configs_tried=4,
+                configs_solved=1,
+            ),
+            _probe(
+                "AdamW[clip:norm1,ema:ema99]",
+                "t1",
+                "f1",
+                "float32",
+                0.8,
+                True,
+                clip="norm1",
+                ema="ema99",
+                configs_tried=4,
+                configs_solved=2,
+            ),
+        ]
+    )
+    res.save(p)
+    loaded = BenchmarkResult.load(p)
+    assert loaded.clips == ("none", "norm1")
+    assert loaded.emas == ("ema99", "none")
+    assert loaded.filter(clips=["norm1"]).candidates == ("AdamW[clip:norm1,ema:ema99]",)
+    assert loaded.filter(emas=["ema99"]).candidates == ("AdamW[clip:norm1,ema:ema99]",)
+    by_clip = loaded.aggregate(group_by="clip", n_boot=0)
+    assert {r.group for r in by_clip} == {"none", "norm1"}
+    rating_norm1 = next(r for r in by_clip if r.group == "norm1")
+    assert rating_norm1.hp_solve_rate == pytest.approx(0.5)
+    assert "HP%" in loaded.format_table(by_clip)

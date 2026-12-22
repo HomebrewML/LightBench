@@ -213,3 +213,23 @@ def test_grid_and_run_schedules() -> None:
     assert res.schedules == ("constant", "cosine")
     assert len(res.filter(schedules=["cosine"]).probes) >= 1
     assert {r.group for r in res.aggregate(group_by="schedule", n_boot=0)} == {"constant", "cosine"}
+
+
+def test_grid_and_run_modifiers() -> None:
+    cands = grid(["AdamW"], clips=["none", "norm1"], emas=["none", "ema99"])
+    assert len(cands) == 4
+    assert cands[0].name == "AdamW[clip:none,ema:none]"
+    assert cands[-1].name == "AdamW[clip:norm1,ema:ema99]"
+    assert cands[-1].axes["clip"] == "norm1"
+    assert cands[-1].axes["ema"] == "ema99"
+
+    res = run(
+        [cands[0], cands[-1]],
+        tasks=["ill_conditioned"],
+        device="cpu",
+        config=RunConfig(mode="full", tol=0.45, step_scale=0.125, verbose=False),
+    )
+    assert res.clips == ("none", "norm1")
+    assert res.emas == ("ema99", "none")
+    assert len(res.filter(clips=["norm1"]).probes) >= 1
+    assert len(res.filter(emas=["ema99"]).probes) >= 1

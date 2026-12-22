@@ -7,6 +7,7 @@ from pathlib import Path
 import typer
 
 from lightbench.hpo import HPOConfig
+from lightbench.modifiers import available_clips, available_emas, resolve_clip, resolve_ema
 from lightbench.precision import available_precisions, resolve_precision
 from lightbench.runner import RunConfig
 from lightbench.runner import run as run_benchmark
@@ -82,6 +83,20 @@ def schedules() -> None:
 
 
 @app.command()
+def modifiers() -> None:
+    """List built-in gradient clipping and weight-averaging (EMA/SWA) presets."""
+    headers = ["Axis", "Preset", "Description"]
+    rows = []
+    for name in available_clips():
+        c = resolve_clip(name)
+        rows.append(["clip", c.name, c.description])
+    for name in available_emas():
+        e = resolve_ema(name)
+        rows.append(["ema", e.name, e.description])
+    typer.echo(_format_markdown_or_text(headers, rows, False))
+
+
+@app.command()
 def run(
     opt: list[str] = typer.Option(..., "--opt", help="Optimizer name(s), e.g. SGD, AdamW, hb:SOAP, hb:Muon."),
     hpo: list[str] = typer.Option(
@@ -103,6 +118,16 @@ def run(
         "--schedule",
         help="LR schedule preset(s): constant, warmup_constant, cosine, cosine_zero, wsd, linear, inv_sqrt.",
     ),
+    clip: list[str] = typer.Option(
+        ["none"],
+        "--clip",
+        help="Gradient clipping preset(s): none, norm0.5, norm1, norm5, agc, value1.",
+    ),
+    ema: list[str] = typer.Option(
+        ["none"],
+        "--ema",
+        help="Weight averaging preset(s): none, ema99, ema995, swa.",
+    ),
     budget: float | None = typer.Option(None, "--budget", help="Optional fixed HPO budget in full-run equivalents."),
     family: list[str] = typer.Option([], "--family", help="Restrict to task family/families."),
     tag: list[str] = typer.Option([], "--tag", help="Require task tag(s)."),
@@ -116,7 +141,16 @@ def run(
     seeds: int = typer.Option(1, "--seeds", help="Number of random seeds per task."),
     step_scale: float = typer.Option(1.0, "--steps-scale", help="Multiply each task's default steps."),
     weight_decay: float = typer.Option(0.0, "--weight-decay", help="Weight decay passed to optimizers."),
-    workers: int = typer.Option(1, "--workers", help="Parallel CPU worker processes."),
+    tune_wd: bool = typer.Option(False, "--tune-wd", help="Include weight_decay in optimizer HPO search space."),
+    confirm_stochastic: bool = typer.Option(
+        True,
+        "--confirm-stochastic/--no-confirm-stochastic",
+        help="Re-run passing stochastic configs on an unseen confirmation seed.",
+    ),
+    max_trial_seconds: float | None = typer.Option(
+        None, "--max-trial-seconds", help="Optional per-probe wall-time budget in seconds."
+    ),
+    workers: int = typer.Option(1, "--workers", help="Parallel worker processes (CPU or multi-GPU CUDA)."),
     explore_configs: int | None = typer.Option(
         None, "--explore-configs", help="Override zoom_sha Sobol explore configs."
     ),
@@ -155,6 +189,9 @@ def run(
         seeds=seeds,
         step_scale=step_scale,
         weight_decay=weight_decay,
+        tune_weight_decay=tune_wd,
+        confirm_stochastic=confirm_stochastic,
+        max_trial_seconds=max_trial_seconds,
         workers=workers,
         max_probes=max_probes,
         timeout_seconds=timeout,
@@ -174,6 +211,8 @@ def run(
         precisions=eff_precisions,
         storages=storage,
         schedules=schedule,
+        clips=clip,
+        emas=ema,
         device=device,
         config=cfg,
     )
@@ -193,10 +232,14 @@ def report(
     dtype: list[str] = typer.Option([], "--dtype", help="Alias for --precision."),
     storage: list[str] = typer.Option([], "--storage", help="Filter to storage mode(s)."),
     schedule: list[str] = typer.Option([], "--schedule", help="Filter to LR schedule preset(s)."),
+    clip: list[str] = typer.Option([], "--clip", help="Filter to gradient clipping preset(s)."),
+    ema: list[str] = typer.Option([], "--ema", help="Filter to weight-averaging preset(s)."),
     family: list[str] = typer.Option([], "--family", help="Filter to family/families."),
     tag: list[str] = typer.Option([], "--tag", help="Require tag(s)."),
     group_by: str = typer.Option(
-        "none", "--group-by", help="Group by: none | family | task | optimizer | hpo | precision | storage | schedule."
+        "none",
+        "--group-by",
+        help="Group by: none | family | task | optimizer | hpo | precision | storage | schedule | clip | ema.",
     ),
     weight_by: str = typer.Option("family", "--weight-by", help="Weighting: family | task."),
     agg: str = typer.Option("mean", "--agg", help="Aggregation: mean | pmean."),
@@ -213,6 +256,8 @@ def report(
         precisions=eff_prec,
         storages=storage or None,
         schedules=schedule or None,
+        clips=clip or None,
+        emas=ema or None,
         families=family or None,
         tags=tag or None,
     )

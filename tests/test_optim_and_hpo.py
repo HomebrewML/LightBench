@@ -19,11 +19,12 @@ from lightbench.hpo import (
     ZoomedSHAHPO,
     evaluate_probe,
 )
+from lightbench.modifiers import available_clips, available_emas, resolve_clip, resolve_ema
 from lightbench.optim import OptimizerSpec, resolve_optimizer
 from lightbench.precision import PrecisionSpec, available_precisions, float_stochastic_round, resolve_precision
 from lightbench.schedule import available_schedules, resolve_schedule
-from lightbench.task import get_template
-from lightbench.types import SpaceDim
+from lightbench.task import Task, TaskState, get_template
+from lightbench.types import SpaceDim, TaskMeta
 
 
 def test_compact_search_spaces_torch_and_custom() -> None:
@@ -248,3 +249,188 @@ def test_schedule_presets_and_execution() -> None:
             )
             assert rec.schedule == sched_name
             assert rec.solved is True
+
+
+def test_modifiers_clip_and_ema_execution() -> None:
+    for name in ("none", "norm0.5", "norm1", "norm5", "agc", "value1"):
+        assert name in available_clips()
+        assert resolve_clip(name).name == name
+    for name in ("none", "ema99", "ema995", "swa"):
+        assert name in available_emas()
+        assert resolve_ema(name).name == name
+    with pytest.raises(ValueError, match="Unknown clip"):
+        resolve_clip("bad_clip")
+    with pytest.raises(ValueError, match="Unknown ema"):
+        resolve_ema("bad_ema")
+
+    tpl = get_template("heavy_tail_noise", 0.25, "cpu", torch.float32, seed=0)
+    fixed_adam = FixedHPO({"lr": 0.05, "1mbeta1": 0.1, "1mbeta2": 0.01})
+    base = evaluate_probe(
+        resolve_optimizer("AdamW"), tpl, steps=96, hpo=fixed_adam, check_every=16, seed=0, confirm_stochastic=False
+    )
+    for cname in ("norm1", "agc", "value1"):
+        rec = evaluate_probe(
+            resolve_optimizer("AdamW"),
+            tpl,
+            steps=96,
+            hpo=fixed_adam,
+            clip=cname,
+            check_every=16,
+            seed=0,
+            confirm_stochastic=False,
+        )
+        assert rec.clip == cname
+        assert math.isfinite(rec.best_metric)
+
+    rec_ema = evaluate_probe(
+        resolve_optimizer("AdamW"),
+        tpl,
+        steps=96,
+        hpo=fixed_adam,
+        ema="ema99",
+        check_every=16,
+        seed=0,
+        confirm_stochastic=False,
+    )
+    rec_swa = evaluate_probe(
+        resolve_optimizer("AdamW"),
+        tpl,
+        steps=96,
+        hpo=fixed_adam,
+        ema="swa",
+        check_every=16,
+        seed=0,
+        confirm_stochastic=False,
+    )
+    assert rec_ema.ema == "ema99" and math.isfinite(rec_ema.best_metric)
+    assert rec_swa.ema == "swa" and math.isfinite(rec_swa.best_metric)
+    assert rec_ema.best_metric != base.best_metric or rec_swa.best_metric != base.best_metric
+
+    # Verify slab optimizer compatibility (HeavyBall SOAP) with clipping + EMA.
+    pytest.importorskip("heavyball")
+    tpl_mat = get_template("kronecker_quadratic", 0.0, "cpu", torch.float32, seed=0)
+    rec_slab = evaluate_probe(
+        resolve_optimizer("hb:SOAP"),
+        tpl_mat,
+        steps=64,
+        hpo=ZoomedSHAHPO(explore_configs=4, warm_configs=0, zoom_configs=0),
+        clip="norm1",
+        ema="ema99",
+        check_every=16,
+        seed=0,
+    )
+    assert rec_slab.clip == "norm1" and rec_slab.ema == "ema99"
+    assert math.isfinite(rec_slab.best_metric)
+
+
+def test_tune_weight_decay_and_configs_solved() -> None:
+    for name in ("SGD", "SGDM", "AdamW"):
+        spec = resolve_optimizer(name, tune_weight_decay=True)
+        assert "weight_decay" in [d.name for d in spec.space]
+        assert spec.to_group_kwargs({"lr": 0.01, "weight_decay": 1e-3})["weight_decay"] == pytest.approx(1e-3)
+
+    if pytest.importorskip("heavyball"):
+        soap = resolve_optimizer("hb:SOAP", tune_weight_decay=True)
+        assert "weight_decay" in [d.name for d in soap.space]
+
+    tpl = get_template("ill_conditioned", 0.0, "cpu", torch.float32, seed=0)
+    rec_wd = evaluate_probe(
+        resolve_optimizer("AdamW", tune_weight_decay=True),
+        tpl,
+        steps=128,
+        hpo=ZoomedSHAHPO(explore_configs=6, warm_configs=0, zoom_configs=0),
+        check_every=16,
+        seed=0,
+    )
+    assert math.isfinite(rec_wd.best_metric)
+    assert "weight_decay" in rec_wd.hparams
+
+    rec_ok = evaluate_probe(
+        resolve_optimizer("AdamW"),
+        tpl,
+        steps=256,
+        hpo=FixedHPO({"lr": 0.1, "1mbeta1": 0.1, "1mbeta2": 0.01}),
+        check_every=16,
+        seed=0,
+    )
+    assert rec_ok.solved is True
+    assert rec_ok.configs_solved >= 1
+    assert 0.0 < rec_ok.solve_rate <= 1.0
+
+    rec_fail = evaluate_probe(
+        resolve_optimizer("SGD"),
+        tpl,
+        steps=16,
+        hpo=FixedHPO({"lr": 1e-8}),
+        check_every=16,
+        seed=0,
+    )
+    assert rec_fail.solved is False
+    assert rec_fail.configs_solved == 0
+    assert rec_fail.solve_rate == pytest.approx(0.0)
+
+
+class _SeedLuckyTask(Task):
+    meta = TaskMeta(
+        name="_seed_lucky_test",
+        family="stochastic",
+        summary="Synthetic task that passes only on seed==0 to test held-out confirmation.",
+        default_steps=32,
+        stochastic=True,
+    )
+
+    @classmethod
+    def describe_difficulty(cls, d: float) -> str:
+        return f"d={d:.2f}"
+
+    def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
+        self.offset = 0.0 if seed == 0 else 5.0
+        super().__init__(
+            difficulty, device, dtype, seed, (torch.tensor([1.0], dtype=torch.float64),), target_metric=0.5
+        )
+
+    def loss_batch(self, stacked, batch, step, state: TaskState):
+        return stacked[0].squeeze(-1).square()
+
+    def metric_batch(self, stacked, step, state: TaskState):
+        return stacked[0].squeeze(-1).abs() + self.offset
+
+
+def test_confirm_stochastic_and_max_trial_seconds() -> None:
+    tpl = _SeedLuckyTask.build_template(0.0, torch.device("cpu"), torch.float32, seed=0)
+    opt = resolve_optimizer("SGD")
+    fixed = FixedHPO({"lr": 0.5})
+
+    unconfirmed = evaluate_probe(opt, tpl, steps=32, hpo=fixed, check_every=8, seed=0, confirm_stochastic=False)
+    assert unconfirmed.solved is True
+
+    confirmed = evaluate_probe(opt, tpl, steps=32, hpo=fixed, check_every=8, seed=0, confirm_stochastic=True)
+    assert confirmed.solved is False
+    assert confirmed.configs_solved == 0
+    assert confirmed.step_evals > unconfirmed.step_evals
+
+    # Genuinely solvable stochastic task passes confirmation.
+    tpl_real = get_template("noisy_quadratic", 0.0, "cpu", torch.float32, seed=0)
+    rec_real = evaluate_probe(
+        resolve_optimizer("AdamW"),
+        tpl_real,
+        steps=256,
+        hpo=FixedHPO({"lr": 0.1, "1mbeta1": 0.1, "1mbeta2": 0.01}),
+        check_every=32,
+        seed=0,
+        confirm_stochastic=True,
+    )
+    assert rec_real.solved is True
+    assert rec_real.configs_solved == 1
+
+    # Tiny wall-time cap terminates cleanly.
+    rec_cap = evaluate_probe(
+        resolve_optimizer("AdamW"),
+        tpl_real,
+        steps=512,
+        hpo=ZoomedSHAHPO(explore_configs=12, warm_configs=0, zoom_configs=0),
+        check_every=16,
+        seed=0,
+        max_trial_seconds=0.001,
+    )
+    assert rec_cap.step_evals >= 0

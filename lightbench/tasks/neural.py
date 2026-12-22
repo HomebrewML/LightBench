@@ -1,4 +1,4 @@
-"""Batched neural network capability tasks: depth, GRU memory, attention recall, plasticity, Transformer induction."""
+"""Batched neural network capability tasks: depth, GRU memory, attention recall, plasticity, Transformer induction, Zipf scale."""
 
 from __future__ import annotations
 
@@ -442,5 +442,120 @@ class TransformerInduction(Task):
         return (
             F.cross_entropy(logits.reshape(bsz * n * k, v), targets.reshape(bsz * n * k), reduction="none")
             .view(bsz, n * k)
+            .mean(dim=-1)
+        )
+
+
+@register
+class ZipfTransformer(Task):
+    meta = TaskMeta(
+        name="zipf_transformer",
+        family="neural",
+        summary="Zipf-skewed embeddings (V=48, α=0..1.5) + Causal Attention+SwiGLU block evaluated uniformly across tail tokens.",
+        tags=frozenset({"non_convex", "stochastic", "neural", "matrix", "attention", "transformer", "sparse", "scale"}),
+        default_steps=1024,
+        cost_hint=3.0,
+        stochastic=True,
+    )
+
+    @classmethod
+    def describe_difficulty(cls, d: float) -> str:
+        return f"α={1.5 * d:.2f}"
+
+    def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
+        self.vocab = 48
+        self.alpha = 1.5 * difficulty
+        self.seq_len = 8
+        self.d_model, self.n_heads, self.d_ff = 24, 2, 32
+        self.head_dim = self.d_model // self.n_heads
+        self.inv_sqrt_hd = 1.0 / math.sqrt(self.head_dim)
+        self.batch_size = 32
+        self.n_classes = 12
+        gen = make_cpu_generator(seed, salt=74)
+
+        ranks = torch.arange(1, self.vocab + 1, dtype=torch.float64)
+        probs = ranks.pow(-self.alpha)
+        self.probs = (probs / probs.sum()).to(dtype=torch.float32)
+
+        e_true = F.normalize(torch.randn(self.vocab, 12, generator=gen, dtype=torch.float64), dim=-1)
+        w_cls = torch.randn(24, self.n_classes, generator=gen, dtype=torch.float64) * 1.5
+        self.e_true = e_true.to(dtype=torch.float32)
+        self.w_cls = w_cls.to(dtype=torch.float32)
+
+        sd = 1.0 / math.sqrt(self.d_model)
+        sff = 1.0 / math.sqrt(self.d_ff)
+        params = (
+            torch.randn(self.vocab, self.d_model, generator=gen, dtype=torch.float64) * 0.2,
+            torch.randn(self.seq_len, self.d_model, generator=gen, dtype=torch.float64) * 0.2,
+            torch.ones(self.d_model, dtype=torch.float64),
+            torch.randn(self.d_model, 3 * self.d_model, generator=gen, dtype=torch.float64) * sd,
+            torch.randn(self.d_model, self.d_model, generator=gen, dtype=torch.float64) * sd,
+            torch.ones(self.d_model, dtype=torch.float64),
+            torch.randn(self.d_model, 2 * self.d_ff, generator=gen, dtype=torch.float64) * sd,
+            torch.randn(self.d_ff, self.d_model, generator=gen, dtype=torch.float64) * sff,
+            torch.ones(self.d_model, dtype=torch.float64),
+            torch.randn(self.d_model, self.n_classes, generator=gen, dtype=torch.float64) * sd,
+        )
+        self.causal_mask = torch.triu(
+            torch.ones(self.seq_len, self.seq_len, device=device, dtype=torch.bool), diagonal=1
+        )
+        val_toks = torch.randint(0, self.vocab, (192, self.seq_len), generator=gen)
+        val_toks[: self.vocab, -1] = torch.arange(self.vocab)
+        val_toks[self.vocab : 2 * self.vocab, 0] = torch.arange(self.vocab)
+        self.x_val = val_toks.to(device=device)
+        self.y_val = self._label(val_toks).to(device=device)
+        super().__init__(difficulty, device, dtype, seed, params, target_metric=0.45)
+
+    def _label(self, toks: Tensor) -> Tensor:
+        feat = torch.cat([self.e_true[toks[:, 0]], self.e_true[toks[:, -1]]], dim=-1)
+        return (feat @ self.w_cls).argmax(dim=-1)
+
+    def _rmsnorm(self, x: Tensor, gain: Tensor) -> Tensor:
+        eps = 1e-3 if x.dtype == torch.float16 else 1e-5
+        return x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps) * gain.view(gain.shape[0], 1, 1, -1)
+
+    def _forward_logits(self, stacked: tuple[Tensor, ...], tokens: Tensor) -> Tensor:
+        tok_e, pos_e, ln1, wqkv, wo, ln2, w12, w3, ln_f, lm_head = stacked
+        bsz = tok_e.shape[0]
+        n, t = tokens.shape
+        x = tok_e[:, tokens, :] + pos_e.unsqueeze(1)
+        h = self._rmsnorm(x, ln1)
+        qkv = torch.einsum("bntd,bdk->bntk", h, wqkv).view(bsz, n, t, 3, self.n_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=3)
+        scores = torch.einsum("bnthd,bnshd->bnhts", q, k) * self.inv_sqrt_hd
+        scores = scores.masked_fill(self.causal_mask, -1e4 if x.dtype == torch.float16 else -1e9)
+        ctx = torch.einsum("bnhts,bnshd->bnthd", F.softmax(scores, dim=-1), v).reshape(bsz, n, t, self.d_model)
+        x = x + torch.einsum("bntd,bdk->bntk", ctx, wo)
+        h2 = self._rmsnorm(x, ln2)
+        gate, up = torch.einsum("bntd,bdk->bntk", h2, w12).chunk(2, dim=-1)
+        x = x + torch.einsum("bntf,bfd->bntd", F.silu(gate) * up, w3)
+        last = self._rmsnorm(x[:, :, -1:, :], ln_f).squeeze(2)
+        return torch.bmm(last, lm_head)
+
+    def sample_batch(self, step: int, gen: torch.Generator) -> tuple[Tensor, Tensor]:
+        toks = torch.multinomial(self.probs, self.batch_size * self.seq_len, replacement=True, generator=gen).view(
+            self.batch_size, self.seq_len
+        )
+        return toks.to(device=self.device), self._label(toks).to(device=self.device)
+
+    def loss_batch(
+        self, stacked: tuple[Tensor, ...], batch: tuple[Tensor, Tensor], step: int, state: TaskState
+    ) -> Tensor:
+        logits = self._forward_logits(stacked, batch[0])
+        bsz, n, c = logits.shape
+        targets = batch[1].unsqueeze(0).expand(bsz, n)
+        return (
+            F.cross_entropy(logits.reshape(bsz * n, c), targets.reshape(bsz * n), reduction="none")
+            .view(bsz, n)
+            .mean(dim=-1)
+        )
+
+    def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
+        logits = self._forward_logits(stacked, self.x_val)
+        bsz, n, c = logits.shape
+        targets = self.y_val.unsqueeze(0).expand(bsz, n)
+        return (
+            F.cross_entropy(logits.reshape(bsz * n, c), targets.reshape(bsz * n), reduction="none")
+            .view(bsz, n)
             .mean(dim=-1)
         )

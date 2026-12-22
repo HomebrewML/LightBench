@@ -1,4 +1,4 @@
-"""Stochastic gradient noise and outlier robustness tasks."""
+"""Stochastic gradient noise, outlier robustness, and batch-size scaling tasks."""
 
 from __future__ import annotations
 
@@ -185,3 +185,53 @@ class CorrelatedNoise(Task):
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
         return _rms(stacked[0])
+
+
+@register
+class BatchSizeScaling(Task):
+    meta = TaskMeta(
+        name="batch_size_scaling",
+        family="stochastic",
+        summary="Fixed-sample-budget (32k) rotated 16x16 quadratic (κ=100) scaling batch size B=32..1024 (1024..32 steps).",
+        tags=frozenset({"convex", "stochastic", "matrix", "scale"}),
+        default_steps=1024,
+        cost_hint=0.7,
+        stochastic=True,
+    )
+
+    @classmethod
+    def describe_difficulty(cls, d: float) -> str:
+        b = round(32.0 * (2.0 ** (5.0 * d)))
+        s = max(16, 32768 // b)
+        return f"B={b},steps={s}"
+
+    def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
+        self.dim = 16
+        self.batch_size = round(32.0 * (2.0 ** (5.0 * difficulty)))
+        self.eff_steps = max(16, 32768 // self.batch_size)
+        self.sigma_eff = 0.06 / math.sqrt(self.batch_size)
+        gen = make_cpu_generator(seed, salt=71)
+        q, _ = torch.linalg.qr(torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64))
+        eigs = torch.logspace(0.0, -1.0, self.dim, dtype=torch.float64)
+        self.a_mat = (q @ torch.diag(eigs) @ q.T).to(device=device, dtype=dtype)
+        w_star = torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64)
+        w0 = w_star + torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64)
+        self.w_star = w_star.to(device=device, dtype=dtype)
+        super().__init__(difficulty, device, dtype, seed, (w0,), target_metric=0.05)
+
+    def effective_steps(self, steps: int) -> int:
+        return max(16, round(self.eff_steps * (float(steps) / float(self.meta.default_steps))))
+
+    def sample_batch(self, step: int, gen: torch.Generator) -> Tensor:
+        return torch.randn((self.dim, self.dim), generator=gen, dtype=torch.float32).to(
+            device=self.device, dtype=self.dtype
+        )
+
+    def loss_batch(self, stacked: tuple[Tensor, ...], batch: Tensor, step: int, state: TaskState) -> Tensor:
+        diff = stacked[0] - self.w_star.unsqueeze(0)
+        return torch.matmul(self.a_mat, diff).square().mean(dim=(-1, -2)) + 2.0 * (
+            diff * (self.sigma_eff * batch.unsqueeze(0))
+        ).mean(dim=(-1, -2))
+
+    def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
+        return _rms(stacked[0] - self.w_star.unsqueeze(0))

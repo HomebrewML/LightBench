@@ -130,13 +130,15 @@ class TaskMeta:
 
 @dataclass(frozen=True, slots=True)
 class Candidate:
-    """Unified benchmarked configuration combining optimizer, HPO, precision, and metadata axes."""
+    """Unified benchmarked configuration combining optimizer, HPO, precision, schedule, stabilizer, and metadata axes."""
 
     name: str
     optimizer: Any
     hpo: Any
     precision: Any
     schedule: Any = None
+    clip: Any = None
+    ema: Any = None
     axes: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -144,12 +146,22 @@ class Candidate:
             from lightbench.schedule import resolve_schedule
 
             object.__setattr__(self, "schedule", resolve_schedule("constant"))
+        if self.clip is None:
+            from lightbench.modifiers import resolve_clip
+
+            object.__setattr__(self, "clip", resolve_clip("none"))
+        if self.ema is None:
+            from lightbench.modifiers import resolve_ema
+
+            object.__setattr__(self, "ema", resolve_ema("none"))
         populated = dict(self.axes)
         populated.setdefault("optimizer", getattr(self.optimizer, "name", str(self.optimizer)))
         populated.setdefault("hpo", getattr(self.hpo, "name", str(self.hpo)))
         populated.setdefault("precision", getattr(self.precision, "name", str(self.precision)))
         populated.setdefault("storage", getattr(self.optimizer, "storage", "float32") or "float32")
         populated.setdefault("schedule", getattr(self.schedule, "name", str(self.schedule)))
+        populated.setdefault("clip", getattr(self.clip, "name", str(self.clip)))
+        populated.setdefault("ema", getattr(self.ema, "name", str(self.ema)))
         object.__setattr__(self, "axes", populated)
 
 
@@ -180,6 +192,7 @@ class ProbeRecord:
     wall_seconds: float
     hparams: dict[str, float]
     weight_decay: float = 0.0
+    configs_solved: int = 0
 
     @property
     def optimizer(self) -> str:
@@ -204,6 +217,18 @@ class ProbeRecord:
     @property
     def schedule(self) -> str:
         return self.axes.get("schedule", "constant")
+
+    @property
+    def clip(self) -> str:
+        return self.axes.get("clip", "none")
+
+    @property
+    def ema(self) -> str:
+        return self.axes.get("ema", "none")
+
+    @property
+    def solve_rate(self) -> float:
+        return self.configs_solved / max(1, self.configs_tried)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -227,6 +252,7 @@ class ProbeRecord:
             "wall_seconds": _encode_float(self.wall_seconds),
             "hparams": {k: _encode_float(v) for k, v in self.hparams.items()},
             "weight_decay": _encode_float(self.weight_decay),
+            "configs_solved": int(self.configs_solved),
         }
 
     @classmethod
@@ -241,11 +267,15 @@ class ProbeRecord:
                 "precision": prec,
                 "storage": str(data.get("storage", "float32")),
                 "schedule": str(data.get("schedule", "constant")),
+                "clip": str(data.get("clip", "none")),
+                "ema": str(data.get("ema", "none")),
             }
         elif "precision" in raw_axes:
             raw_axes["precision"] = normalize_precision_alias(raw_axes["precision"])
 
         steps_used = int(data.get("steps_used", 0))
+        solved = bool(data["solved"])
+        configs_solved = int(data["configs_solved"]) if "configs_solved" in data else (1 if solved else 0)
         return cls(
             candidate=candidate,
             axes=raw_axes,
@@ -255,7 +285,7 @@ class ProbeRecord:
             seed=int(data["seed"]),
             difficulty=_decode_float(data["difficulty"]),
             difficulty_desc=str(data.get("difficulty_desc", "")),
-            solved=bool(data["solved"]),
+            solved=solved,
             progress=_decode_float(data.get("progress", 0.0)),
             best_metric=_decode_float(data.get("best_metric", math.inf)),
             init_metric=_decode_float(data.get("init_metric", 1.0)),
@@ -267,6 +297,7 @@ class ProbeRecord:
             wall_seconds=_decode_float(data.get("wall_seconds", 0.0)),
             hparams={k: _decode_float(v) for k, v in data.get("hparams", {}).items()},
             weight_decay=_decode_float(data.get("weight_decay", 0.0)),
+            configs_solved=configs_solved,
         )
 
 
@@ -287,6 +318,8 @@ class CellSummary:
     wall_seconds: float
     best_hparams: dict[str, float]
     difficulty_desc: str
+    configs_tried: int = 0
+    configs_solved: int = 0
 
     @property
     def optimizer(self) -> str:
@@ -312,6 +345,14 @@ class CellSummary:
     def schedule(self) -> str:
         return self.axes.get("schedule", "constant")
 
+    @property
+    def clip(self) -> str:
+        return self.axes.get("clip", "none")
+
+    @property
+    def ema(self) -> str:
+        return self.axes.get("ema", "none")
+
 
 @dataclass(frozen=True, slots=True)
 class Rating:
@@ -332,6 +373,7 @@ class Rating:
     step_evals: int
     wall_seconds: float
     status: str = "active"
+    hp_solve_rate: float = 0.0
 
     @property
     def optimizer(self) -> str:

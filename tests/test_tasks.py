@@ -1,4 +1,4 @@
-"""Verify all 23 LightBench 2.0 tasks across dtypes, nonzero gradients, isolation, and closure safety."""
+"""Verify all 25 LightBench 2.0 tasks across dtypes, nonzero gradients, isolation, and closure safety."""
 
 from __future__ import annotations
 
@@ -16,8 +16,10 @@ DTYPES = (torch.float64, torch.float32, torch.bfloat16, torch.float16)
 
 
 def test_task_count_families_and_matrix_balance() -> None:
-    assert len(TASKS) == 23
+    assert len(TASKS) == 25
     assert "transformer_induction" in TASKS
+    assert "batch_size_scaling" in TASKS
+    assert "zipf_transformer" in TASKS
     s = lightbench.suite()
     assert set(s.families) == {
         "conditioning",
@@ -28,15 +30,16 @@ def test_task_count_families_and_matrix_balance() -> None:
         "stochastic",
     }
     matrix_tasks = s.filter(tags=["matrix"])
-    assert len(matrix_tasks) >= 18
+    assert len(matrix_tasks) >= 20
 
 
 def test_suite_filtering() -> None:
     assert len(lightbench.suite(families=["conditioning"])) == 6
     assert lightbench.suite(tags=["precision"]).names == ("precision_swamping",)
     assert len(lightbench.suite(tags=["second_order"])) == 3
-    assert len(lightbench.suite(exclude_families=["neural"])) == 18
-    assert len(lightbench.suite(dtypes=["bf16"])) == 23
+    assert len(lightbench.suite(exclude_families=["neural"])) == 19
+    assert len(lightbench.suite(dtypes=["bf16"])) == 25
+    assert len(lightbench.suite(tags=["scale"])) == 2
     convex = lightbench.suite(tags=["convex"])
     assert convex and all("convex" in t.meta.tags for t in convex)
 
@@ -174,3 +177,20 @@ def test_template_lru_cache() -> None:
     a = get_template("ill_conditioned", 0.5, "cpu", torch.float32, seed=0)
     b = get_template("ill_conditioned", 0.5, "cpu", torch.float32, seed=0)
     assert a is b
+
+
+def test_batch_size_scaling_effective_steps() -> None:
+    tpl0 = get_template("batch_size_scaling", 0.0, "cpu", torch.float32, seed=0)
+    tpl1 = get_template("batch_size_scaling", 1.0, "cpu", torch.float32, seed=0)
+    assert tpl0.effective_steps(1024) == 1024
+    assert tpl1.effective_steps(1024) == 32
+    rec = lightbench.evaluate_probe(
+        lightbench.resolve_optimizer("AdamW"),
+        tpl1,
+        steps=1024,
+        hpo=lightbench.FixedHPO({"lr": 0.05, "1mbeta1": 0.1, "1mbeta2": 0.01}),
+        check_every=32,
+        seed=0,
+    )
+    assert rec.steps_budget == 32
+    assert rec.steps_used <= 32

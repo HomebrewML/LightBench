@@ -18,6 +18,7 @@ from typing import Any
 import torch
 
 from lightbench.hpo import HPO, HPOConfig, TransferHPO, evaluate_probe, resolve_hpo
+from lightbench.modifiers import ClipSpec, EMASpec, resolve_clip, resolve_ema
 from lightbench.optim import OptimizerSpec, normalize_storage, resolve_optimizer
 from lightbench.precision import PrecisionSpec, resolve_precision
 from lightbench.schedule import ScheduleSpec, resolve_schedule
@@ -42,6 +43,9 @@ class RunConfig:
     seeds: int = 1
     step_scale: float = 1.0
     weight_decay: float = 0.0
+    tune_weight_decay: bool = False
+    confirm_stochastic: bool = True
+    max_trial_seconds: float | None = None
     workers: int = 1
     max_probes: int | None = None
     timeout_seconds: float | None = None
@@ -57,24 +61,38 @@ def grid(
     precisions: Sequence[str | torch.dtype | PrecisionSpec] = ("float32",),
     storages: Sequence[str] = ("float32",),
     schedules: Sequence[str | ScheduleSpec] = ("constant",),
+    clips: Sequence[str | ClipSpec] = ("none",),
+    emas: Sequence[str | EMASpec] = ("none",),
     weight_decay: float = 0.0,
+    tune_weight_decay: bool = False,
     hpo_cfg: HPOConfig | None = None,
     budget: float | None = None,
     extra_axes: dict[str, str] | None = None,
 ) -> list[Candidate]:
-    """Expand a Cartesian product of optimizers, HPOs, precisions, storages, and schedules into ``Candidate`` objects."""
+    """Expand a Cartesian product of optimizers, HPOs, precisions, storages, schedules, clips, and EMAs."""
     hpo_objs = [resolve_hpo(h, budget=budget, hpo_cfg=hpo_cfg) for h in hpos]
     prec_objs = [resolve_precision(p) for p in precisions]
     norm_storages = [normalize_storage(s) for s in storages]
     sched_objs = [resolve_schedule(s) for s in schedules]
+    clip_objs = [resolve_clip(c) for c in clips]
+    ema_objs = [resolve_ema(e) for e in emas]
 
     vary_hpo = len(hpo_objs) > 1 or any(h.name != "zoom_sha" for h in hpo_objs)
     vary_prec = len(prec_objs) > 1 or any(p.name != "float32" for p in prec_objs)
     vary_storage = len(norm_storages) > 1 or any(s != "float32" for s in norm_storages)
     vary_sched = len(sched_objs) > 1 or any(s.name != "constant" for s in sched_objs)
+    vary_clip = len(clip_objs) > 1 or any(c.name != "none" for c in clip_objs)
+    vary_ema = len(ema_objs) > 1 or any(e.name != "none" for e in ema_objs)
 
     def _format_name(
-        opt_name: str, hpo_name: str, prec_name: str, stor_name: str, sched_name: str, force_all: bool = False
+        opt_name: str,
+        hpo_name: str,
+        prec_name: str,
+        stor_name: str,
+        sched_name: str,
+        clip_name: str,
+        ema_name: str,
+        force_all: bool = False,
     ) -> str:
         label = opt_name
         tags: list[str] = []
@@ -82,6 +100,10 @@ def grid(
             tags.append(prec_name)
         if force_all or vary_storage:
             tags.append(f"s:{stor_name}" if (force_all or vary_prec) else stor_name)
+        if force_all or vary_clip:
+            tags.append(f"clip:{clip_name}")
+        if force_all or vary_ema:
+            tags.append(f"ema:{ema_name}")
         if tags:
             label = f"{label}[{','.join(tags)}]"
         if force_all or vary_sched:
@@ -90,23 +112,45 @@ def grid(
             label = f"{label}/{hpo_name}"
         return label
 
-    raw_items: list[tuple[OptimizerSpec, HPO, PrecisionSpec, str, ScheduleSpec, str]] = []
+    raw_items: list[tuple[OptimizerSpec, HPO, PrecisionSpec, str, ScheduleSpec, ClipSpec, EMASpec, str]] = []
     seen_names: set[str] = set()
     collisions = False
-    for opt_in, hpo_obj, prec_obj, stor, sched_obj in itertools.product(
-        optimizers, hpo_objs, prec_objs, norm_storages, sched_objs
+    for opt_in, hpo_obj, prec_obj, stor, sched_obj, clip_obj, ema_obj in itertools.product(
+        optimizers, hpo_objs, prec_objs, norm_storages, sched_objs, clip_objs, ema_objs
     ):
-        opt_spec = resolve_optimizer(opt_in, weight_decay=weight_decay, storage=stor)
-        name = _format_name(opt_spec.name, hpo_obj.name, prec_obj.name, stor, sched_obj.name)
+        opt_spec = resolve_optimizer(
+            opt_in,
+            weight_decay=weight_decay,
+            storage=stor,
+            tune_weight_decay=tune_weight_decay,
+        )
+        name = _format_name(
+            opt_spec.name,
+            hpo_obj.name,
+            prec_obj.name,
+            stor,
+            sched_obj.name,
+            clip_obj.name,
+            ema_obj.name,
+        )
         if name in seen_names:
             collisions = True
         seen_names.add(name)
-        raw_items.append((opt_spec, hpo_obj, prec_obj, stor, sched_obj, name))
+        raw_items.append((opt_spec, hpo_obj, prec_obj, stor, sched_obj, clip_obj, ema_obj, name))
 
     out: list[Candidate] = []
-    for opt_spec, hpo_obj, prec_obj, stor, sched_obj, name in raw_items:
+    for opt_spec, hpo_obj, prec_obj, stor, sched_obj, clip_obj, ema_obj, name in raw_items:
         final_name = (
-            _format_name(opt_spec.name, hpo_obj.name, prec_obj.name, stor, sched_obj.name, force_all=True)
+            _format_name(
+                opt_spec.name,
+                hpo_obj.name,
+                prec_obj.name,
+                stor,
+                sched_obj.name,
+                clip_obj.name,
+                ema_obj.name,
+                force_all=True,
+            )
             if collisions
             else name
         )
@@ -116,6 +160,8 @@ def grid(
             "precision": prec_obj.name,
             "storage": stor,
             "schedule": sched_obj.name,
+            "clip": clip_obj.name,
+            "ema": ema_obj.name,
             **(extra_axes or {}),
         }
         out.append(
@@ -125,6 +171,8 @@ def grid(
                 hpo=hpo_obj,
                 precision=prec_obj,
                 schedule=sched_obj,
+                clip=clip_obj,
+                ema=ema_obj,
                 axes=axes,
             )
         )
@@ -275,9 +323,21 @@ def _append_status(path: Path, statuses: dict[str, str]) -> None:
 
 
 def _worker_eval_probe(args: tuple[Any, ...]) -> ProbeRecord:
-    candidate, task_name, d_next, dev_str, compute_dtype, seed, steps, warm, weight_decay, check_every, probe_seed = (
-        args
-    )
+    (
+        candidate,
+        task_name,
+        d_next,
+        dev_str,
+        compute_dtype,
+        seed,
+        steps,
+        warm,
+        weight_decay,
+        check_every,
+        probe_seed,
+        confirm_stochastic,
+        max_trial_seconds,
+    ) = args
     dev = torch.device(dev_str)
     with _cpu_single_thread(dev):
         template = get_template(task_name, d_next, dev, compute_dtype, seed)
@@ -289,6 +349,8 @@ def _worker_eval_probe(args: tuple[Any, ...]) -> ProbeRecord:
             weight_decay=weight_decay,
             check_every=check_every,
             seed=probe_seed,
+            confirm_stochastic=confirm_stochastic,
+            max_trial_seconds=max_trial_seconds,
         )
 
 
@@ -300,14 +362,16 @@ def _coerce_candidates(
     dtypes: Sequence[str | torch.dtype] | None,
     storages: Sequence[str] | None,
     schedules: Sequence[str | ScheduleSpec] | None,
+    clips: Sequence[str | ClipSpec] | None,
+    emas: Sequence[str | EMASpec] | None,
     cfg: RunConfig,
 ) -> list[Candidate]:
     if not items:
         raise ValueError("At least one candidate or optimizer must be provided.")
     if all(isinstance(x, Candidate) for x in items):
-        if any(v is not None for v in (hpos, precisions, dtypes, storages, schedules)):
+        if any(v is not None for v in (hpos, precisions, dtypes, storages, schedules, clips, emas)):
             raise ValueError(
-                "Do not pass hpos/precisions/dtypes/storages/schedules when providing explicit Candidate objects."
+                "Do not pass hpos/precisions/dtypes/storages/schedules/clips/emas when providing explicit Candidate objects."
             )
         return list(items)
     if any(isinstance(x, Candidate) for x in items):
@@ -317,13 +381,18 @@ def _coerce_candidates(
     eff_hpos = hpos if hpos is not None else (cfg.hpo,)
     eff_stor = storages if storages is not None else ("float32",)
     eff_sched = schedules if schedules is not None else ("constant",)
+    eff_clips = clips if clips is not None else ("none",)
+    eff_emas = emas if emas is not None else ("none",)
     return grid(
         items,
         hpos=eff_hpos,
         precisions=eff_precs,
         storages=eff_stor,
         schedules=eff_sched,
+        clips=eff_clips,
+        emas=eff_emas,
         weight_decay=cfg.weight_decay,
+        tune_weight_decay=cfg.tune_weight_decay,
         hpo_cfg=cfg.hpo,
     )
 
@@ -339,6 +408,8 @@ def run(
     dtypes: Sequence[str | torch.dtype] | None = None,
     storages: Sequence[str] | None = None,
     schedules: Sequence[str | ScheduleSpec] | None = None,
+    clips: Sequence[str | ClipSpec] | None = None,
+    emas: Sequence[str | EMASpec] | None = None,
     device: str | torch.device = "auto",
     config: RunConfig | None = None,
     probe_fn: Callable[..., ProbeRecord] | None = None,
@@ -356,6 +427,8 @@ def run(
         dtypes=dtypes,
         storages=storages,
         schedules=schedules,
+        clips=clips,
+        emas=emas,
         cfg=cfg,
     )
     cand_map = {c.name: c for c in cand_list}
@@ -476,17 +549,26 @@ def run(
         src_key = (transfer_sources[cand_name], task_name, seed)
         return bool(cell_probes.get(src_key))
 
-    use_pool = cfg.workers > 1 and probe_fn is None and dev.type == "cpu"
+    use_pool = cfg.workers > 1 and probe_fn is None and dev.type in ("cpu", "cuda")
+    if dev.type == "cuda":
+        if dev.index is not None:
+            free_devs = [str(dev)] * cfg.workers
+        else:
+            n_gpus = max(1, torch.cuda.device_count())
+            free_devs = [f"cuda:{i % n_gpus}" for i in range(cfg.workers)]
+    else:
+        free_devs = [str(dev)] * cfg.workers
     executor: ProcessPoolExecutor | None = (
         ProcessPoolExecutor(max_workers=cfg.workers, mp_context=mp.get_context("spawn")) if use_pool else None
     )
-    in_flight: dict[Future[ProbeRecord], CellKey] = {}
+    in_flight: dict[Future[ProbeRecord], tuple[CellKey, str]] = {}
     in_flight_cells: set[CellKey] = set()
 
     def _harvest(done_futs: Iterable[Future[ProbeRecord]]) -> None:
         for fut in done_futs:
-            cell = in_flight.pop(fut)
+            cell, dev_slot = in_flight.pop(fut)
             in_flight_cells.discard(cell)
+            free_devs.append(dev_slot)
             _record_probe(fut.result())
 
     try:
@@ -563,13 +645,14 @@ def run(
                         steps = max(cfg.hpo.check_every, round(task.meta.default_steps * cfg.step_scale))
                         warm = _warm_for_cell(cell, d_next)
                         p_seed = seed * 10_000 + len(cell_probes[cell]) * 31
+                        dev_slot = free_devs.pop(0)
                         fut = executor.submit(
                             _worker_eval_probe,
                             (
                                 cand,
                                 task_name,
                                 d_next,
-                                str(dev),
+                                dev_slot,
                                 cand.precision.compute_dtype,
                                 seed,
                                 steps,
@@ -577,9 +660,11 @@ def run(
                                 cfg.weight_decay,
                                 cfg.hpo.check_every,
                                 p_seed,
+                                cfg.confirm_stochastic,
+                                cfg.max_trial_seconds,
                             ),
                         )
-                        in_flight[fut] = cell
+                        in_flight[fut] = (cell, dev_slot)
                         in_flight_cells.add(cell)
 
                     if not in_flight:
@@ -622,6 +707,8 @@ def run(
                             weight_decay=cfg.weight_decay,
                             check_every=cfg.hpo.check_every,
                             seed=p_seed,
+                            confirm_stochastic=cfg.confirm_stochastic,
+                            max_trial_seconds=cfg.max_trial_seconds,
                         )
                     _record_probe(rec)
     finally:

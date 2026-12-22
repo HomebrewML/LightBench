@@ -133,6 +133,10 @@ def _norm_axis_key(key: str) -> str:
         return "precision"
     if key == "schedules":
         return "schedule"
+    if key == "clips":
+        return "clip"
+    if key == "emas":
+        return "ema"
     return key
 
 
@@ -197,6 +201,14 @@ class BenchmarkResult:
         return tuple(sorted({self.candidate_axes.get(c, {}).get("schedule", "constant") for c in self.candidates}))
 
     @property
+    def clips(self) -> tuple[str, ...]:
+        return tuple(sorted({self.candidate_axes.get(c, {}).get("clip", "none") for c in self.candidates}))
+
+    @property
+    def emas(self) -> tuple[str, ...]:
+        return tuple(sorted({self.candidate_axes.get(c, {}).get("ema", "none") for c in self.candidates}))
+
+    @property
     def families(self) -> tuple[str, ...]:
         fams = {self.task_meta.get(c[1], {}).get("family", "") for c in self.expected_cells}
         return tuple(sorted(f for f in fams if f))
@@ -217,6 +229,8 @@ class BenchmarkResult:
         dtypes: Iterable[str | torch.dtype] | None = None,
         storages: Iterable[str] | None = None,
         schedules: Iterable[str] | None = None,
+        clips: Iterable[str] | None = None,
+        emas: Iterable[str] | None = None,
         axes: dict[str, Iterable[str]] | None = None,
         tasks: Iterable[str] | None = None,
         families: Iterable[str] | None = None,
@@ -239,6 +253,10 @@ class BenchmarkResult:
             want_axes["storage"] = {normalize_precision_alias(s) for s in storages}
         if schedules is not None:
             want_axes["schedule"] = {str(s).strip().lower() for s in schedules}
+        if clips is not None:
+            want_axes["clip"] = {str(c).strip().lower() for c in clips}
+        if emas is not None:
+            want_axes["ema"] = {str(e).strip().lower() for e in emas}
         if axes is not None:
             for k, vals in axes.items():
                 nk = _norm_axis_key(k)
@@ -256,7 +274,8 @@ class BenchmarkResult:
             if want_cands is not None and cand not in want_cands:
                 return False
             for ak, allowed in want_axes.items():
-                val = cand_axes.get(ak, "")
+                default_val = "none" if ak in ("clip", "ema") else ""
+                val = cand_axes.get(ak, default_val)
                 if ak in ("precision", "storage"):
                     val = normalize_precision_alias(val) if val else ""
                 if val not in allowed:
@@ -329,6 +348,8 @@ class BenchmarkResult:
                     wall_seconds=sum(p.wall_seconds for p in probes_all),
                     best_hparams=dict(best_p.hparams) if best_p is not None else {},
                     difficulty_desc=best_p.difficulty_desc if best_p is not None else "",
+                    configs_tried=sum(p.configs_tried for p in probes_all),
+                    configs_solved=sum(p.configs_solved for p in probes_all),
                 )
             )
         return summaries
@@ -386,6 +407,8 @@ class BenchmarkResult:
                 g = s.task
             elif gb in s.axes:
                 g = s.axes[gb]
+            elif gb in ("clip", "ema"):
+                g = "none"
             else:
                 raise ValueError(
                     f"Unknown group_by='{group_by}'. Expected 'none', 'family', 'task', or an axis key "
@@ -440,6 +463,7 @@ class BenchmarkResult:
                     step_evals=sum(s.step_evals for s in slist),
                     wall_seconds=sum(s.wall_seconds for s in slist),
                     status=self.statuses.get(cand, "active"),
+                    hp_solve_rate=sum(s.configs_solved for s in slist) / max(1, sum(s.configs_tried for s in slist)),
                 )
             )
 
@@ -597,6 +621,7 @@ class BenchmarkResult:
             "95% CI [lo, hi]",
             "Tasks",
             "Probes",
+            "HP%",
             "Steps",
             "Time",
             "Status",
@@ -610,6 +635,7 @@ class BenchmarkResult:
                 f"[{r.ci_lo:4.1f}, {r.ci_hi:4.1f}]",
                 f"{r.n_probed_tasks}/{r.n_tasks}",
                 str(r.n_probes),
+                f"{r.hp_solve_rate * 100:4.0f}%",
                 _fmt_steps(r.step_evals),
                 f"{r.wall_seconds:.1f}s",
                 r.status,
