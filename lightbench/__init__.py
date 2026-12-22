@@ -1,65 +1,47 @@
-"""LightBench benchmark suite."""
+"""LightBench 2.0: principled, fast capability benchmark suite for PyTorch optimizers."""
 
-from collections.abc import Sequence
-from importlib import import_module
-from pathlib import Path
+from lightbench.hpo import HPOConfig
+from lightbench.optim import OptimizerSpec, resolve_optimizer
+from lightbench.runner import RunConfig, run
+from lightbench.scoring import BenchmarkResult, cell_bracket
+from lightbench.task import BatchedTemplate, Task, TaskState, TaskSuite, available, get_task, register, suite
+from lightbench.types import (
+    ALL_DTYPES,
+    CellKey,
+    CellSummary,
+    PairwiseComparison,
+    ProbeRecord,
+    Rating,
+    SpaceDim,
+    TaskMeta,
+    dtype_name,
+    resolve_dtype,
+)
 
-import torch
-
-__all__ = ["available", "load", "resolve_dtype"]
-
-
-def load(name: str):
-    """Import a LightBench module by its benchmark name."""
-    return import_module(f".{name}", __name__)
-
-
-_EXCLUDED = {
-    "__init__",
-    "__main__",
-    "utils",
-    "run_all_benchmarks",
-    "cli",
-    "format_results",
-    "merge_logs",
-    "generate_animations",
-    "create_hiker_analogy_diagram",
-    "loss_contour",
-    "relu_boundaries",
-}
-
-
-def available():
-    """Return all benchmark module names bundled with LightBench."""
-    pkg_dir = Path(__file__).resolve().parent
-    return sorted(p.stem for p in pkg_dir.glob("*.py") if p.stem not in _EXCLUDED)
-
-
-def resolve_dtype(value):
-    """Normalize a dtype specification to a ``torch.dtype`` or ``None``.
-
-    Accepts string names (``"float32"``), ``torch.dtype`` objects, or
-    single-element sequences of either.  ``None`` and empty sequences
-    return ``None``.
-    """
-    if value is None:
-        return None
-
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-        value = list(value)
-        if not value:
-            return None
-        if len(value) > 1:
-            raise ValueError(f"Expected a single dtype, received {len(value)} values.")
-        value = value[0]
-
-    if isinstance(value, torch.dtype):
-        return value
-
-    if isinstance(value, str):
-        attr = getattr(torch, value, None)
-        if isinstance(attr, torch.dtype):
-            return attr
-        raise ValueError(f"Unknown torch dtype '{value}'")
-
-    raise TypeError(f"Unsupported dtype specification: {type(value)!r}")
+__all__ = [
+    "ALL_DTYPES",
+    "BatchedTemplate",
+    "BenchmarkResult",
+    "CellKey",
+    "CellSummary",
+    "HPOConfig",
+    "OptimizerSpec",
+    "PairwiseComparison",
+    "ProbeRecord",
+    "Rating",
+    "RunConfig",
+    "SpaceDim",
+    "Task",
+    "TaskMeta",
+    "TaskState",
+    "TaskSuite",
+    "available",
+    "cell_bracket",
+    "dtype_name",
+    "get_task",
+    "register",
+    "resolve_dtype",
+    "resolve_optimizer",
+    "run",
+    "suite",
+]

@@ -1,119 +1,85 @@
-# LightBench
+# LightBench 2.0
 
-[![PyPI - Version](https://img.shields.io/pypi/v/lightbench.svg)](https://pypi.org/project/lightbench)
+A minimal, principled, and fast capability benchmark suite for PyTorch optimizers.
 
-LightBench is the standalone benchmark suite for HeavyBall optimizers. It curates dozens of stiff, stochastic, and
-resource-intensive optimization workloads so you can benchmark new PyTorch optimizers with the same rigor used inside
-HeavyBall.
+Instead of dozens of ad-hoc pass/fail scripts across coarse `trivial..nightmare` buckets, LightBench 2.0 models every task as a **continuous capability curve** over difficulty `d ∈ [0, 1]` (score `0..100`), evaluated with:
 
-## Highlights
-
-- 50+ ready-to-run tasks spanning convex, non-convex, multi-objective, and data-imbalanced regimes.
-- Typer-powered CLI with consistent flags for optimizers, dtype, difficulty, and termination criteria.
-- Reproducible harness that streams metrics to stdout and captures Markdown reports and CSV artifacts by default.
-- Ships with helper utilities and visualizations, from the original HeavyBall benchmark module.
+- **Batched multi-fidelity HPO** — a single optimizer instance steps all candidate configs simultaneously across stacked parameter replicas using Successive Halving, warm-starting from neighboring difficulties, and exiting immediately on solve or divergence.
+- **Global-efficiency racing** — an adaptive scheduler bisects the exact `[lo, hi]` difficulty bracket of the highest information-gain-per-second cell, stopping dominated optimizers as soon as their deterministic evaluation interval falls below a competitor (no wasted probes on SGD when its interval is `[10, 30]` and another optimizer is `[50, 100]`).
+- **Dual uncertainty** — every rating separates *evaluation uncertainty* (`Eval [lo, hi]`, shrinking to `0` as bisection converges) from *task-sampling uncertainty* (`95% CI [lo, hi]`, computed via paired/weighted bootstrap across tasks).
+- **Dtype- & metadata-aware filtering/grouping** — every run logs structured JSONL records tagged with `dtype`, `family`, and `tags` so you can filter (e.g., `bfloat16` only) and group (`family`, `dtype`, `task`) after the fact without re-running.
 
 ## Installation
 
-LightBench targets Python 3.9+ and PyTorch 2.1 through 2.x. The suite currently depends on HeavyBall 2.0 or newer for
-optimizer implementations.
-
-### Stable release (PyPI)
-
 ```bash
-pip install lightbench
-```
-
-The wheel publishes the `lightbench` console script and allows `python -m lightbench` entry points in any
-environment.
-
-### From source (preview channel)
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
 pip install -e .
+# optional: HeavyBall optimizer support
+pip install -e ".[heavyball]"
+# development tools
+pip install -e ".[dev]"
 ```
 
-The editable install exposes the same console script while tracking the main branch.
+Core dependencies: `torch`, `numpy`, `typer`. Zero external dataset downloads. Works identically on CPU and CUDA across `float64`, `float32`, `bfloat16`, and `float16`.
 
-## Quick Start
-
-Run the full benchmark harness after installation to reproduce the internal HeavyBall dashboards:
+## CLI Quick Start
 
 ```bash
-lightbench --opt ForeachSOAP --opt AdamW --steps 100000 --difficulties trivial medium
+# Inspect all 24 tasks, difficulty ranges, dtypes, and tags
+lightbench tasks
+
+# Race optimizers with global interval bisection & dominance pruning
+lightbench run --opt SGD --opt SGDM --opt AdamW --dtype float32 --dtype bfloat16 --output results.jsonl --matrix
+
+# Slice and aggregate saved logs (e.g., bf16 only, grouped by family)
+lightbench report results.jsonl --dtype bf16 --group-by family
+
+# Paired task-level comparison
+lightbench report results.jsonl --dtype fp32 --compare AdamW,SGDM
 ```
 
-Every CLI entry supports `--help`. For the global runner:
-
-```bash
-lightbench --help
-```
-
-By default LightBench streams progress to stdout and stores aggregate results in `benchmark_results.md` in the working directory.
-
-## Running Individual Benchmarks
-
-Each benchmark is a Python module under the `lightbench` namespace and can be executed directly:
-
-```bash
-python -m lightbench.beale --opt ForeachSOAP
-python -m lightbench.class_imbalance_rare --opt Adam
-python -m lightbench.xor_sequence --help
-```
-
-All modules expose consistent flags for optimizers (`--opt`), seeds, and termination criteria.
-
-## Benchmark Families
-
-LightBench organizes tasks into thematic groups to help you target problem classes quickly:
-
-- **Deterministic classics**: Rosenbrock, Beale, Rastrigin, and other analytic surfaces for rapid optimizer sanity checks.
-- **Stochastic data pipelines**: Class imbalance, noisy matmul, and transfer tasks stress variance handling and adaptive
-  scheduling.
-- **Multi-objective and constrained**: Pareto, frontier, and penalty-based suites validate trade-off handling.
-- **High-memory stressors**: Sparse attention, sequence XOR, and large-batch language workloads surface allocator and
-  checkpointing regressions.
-- **AutoML integrations**: Seamless Optuna/OptunaHub hooks enable hyperparameter sweeps and collaborative experiment
-  sharing.
-
-Use the Python API to enumerate and load tasks:
+## Python API
 
 ```python
 import lightbench
 
-lightbench.available()       # list all benchmark names
-lightbench.load("beale")     # import a benchmark module
-lightbench.resolve_dtype("float32")  # normalize dtype specs
+tasks = lightbench.suite(families=["conditioning", "geometry"], dtypes=["bfloat16"])
+result = lightbench.run(
+    ["SGD", "SGDM", "AdamW"],
+    tasks=tasks,
+    dtypes=("float32", "bfloat16"),
+    config=lightbench.RunConfig(mode="rank", tol=0.05, cache_path="run.jsonl"),
+)
+
+# Filter to bf16 and group by family
+bf16_ratings = result.filter(dtypes=["bf16"]).aggregate(group_by="family")
+print(result.format_table(bf16_ratings, markdown=True))
+
+# Paired comparison
+cmp = result.filter(dtypes=["float32"]).compare("AdamW", "SGDM")
+print(cmp)
 ```
 
-## Outputs & Artifacts
+## Task Families (24 Tasks)
 
-- Markdown reports: `benchmark_results.md`
-- Optional plots and GIFs from bundled helper scripts
+| Family | Tasks | What It Measures |
+|---|---|---|
+| `conditioning` | `ill_conditioned`, `rotated_quadratic`, `layer_scale`, `init_scale`, `cauchy_scale`, `precision_swamping` | Diagonal & Kronecker-coupled curvature, multi-layer scale mismatch, vanishing gradients, `bf16`/`fp16` swamping (`--tag precision`) |
+| `geometry` | `rosenbrock`, `spiral`, `plateau`, `saddle`, `rastrigin` | Curved valleys, exponentially flat plateaus, strict saddles, multimodal barriers |
+| `stochastic` | `gaussian_noise`, `heavy_tail_noise`, `gradient_spikes`, `correlated_noise` | Gaussian, Cauchy heavy-tailed, rare multiplicative spike, and AR(1) temporally correlated noise |
+| `non_smooth` | `sharp_constraint`, `sparse_updates`, `quantized_grad` | Exact penalty kinks, Bernoulli-sparse gradients, 12-bit to 2-bit uniformly quantized gradients |
+| `non_stationary` | `moving_target`, `stale_gradients` | Sinusoidal target tracking, exact ring-buffer delayed gradients |
+| `neural` | `deep_chain`, `xor_memory`, `modular_generalization`, `continual_plasticity` | Deep linear matrix chains, selective 2-spot XOR GRU, mod-47 generalization, continual teacher shifts |
 
-## Integrating With HeavyBall
+## Racing Modes
 
-LightBench imports optimizers, schedulers, and utilities from `heavyball`. Install HeavyBall from source or PyPI before
-running benchmarks against unreleased optimizer changes. When developing both packages locally, keep them in the same
-environment to ensure Typer entry points locate matching versions.
+- `rank` (default): prunes any optimizer whose deterministic `[lo, hi]` interval is strictly disjoint from all others and strictly below the current leader's lower bound; refines the leader until settled.
+- `best`: keeps refining until the top-`k` optimizers are separated from the rest (prunes any optimizer with `hi < L_k`).
+- `full`: bisects every `(optimizer, task, dtype)` cell to `--tol`.
 
-Historical HeavyBall benchmark docs now live in `HeavyBall/docs/benchmark.md` and link back to this project for
-deployment steps, dataset descriptions, and canonical results.
+## Custom Optimizers
 
-## Repository Layout
-
-- `lightbench/`: Benchmarks, Typer CLIs, utilities, and helper scripts.
-- `pyproject.toml`: Project metadata, dependencies, and console-script definitions.
-- `README.md`: You are here.
-
-## Contributing & Support
-
-- File issues or feature requests in the HeavyBall repository while LightBench is in preview.
-- Use discussions to propose new benchmark families or share reproducibility reports.
-- Run `pip install -e .[dev]` for plotting extras when developing notebooks or visualizations.
+Pass any `torch.optim` class/name, HeavyBall optimizer name (with optional `cautious-` / `mars-` prefix), `"module.path:Class"` string, custom callable, or explicit `OptimizerSpec` — search-space dimensions are inferred strictly from the optimizer's signature.
 
 ## License
 
-LightBench is released under the BSD 3-Clause License, matching the HeavyBall optimizer library.
+BSD 3-Clause License.
