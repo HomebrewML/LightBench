@@ -193,60 +193,75 @@ class MyHPO(HPO):
 
 Note: Bare `"Muon"` resolves to `heavyball.Muon` (routes 2D→Muon, 1D→AdamW); use `"torch:Muon"` for PyTorch's 2D-only `Muon`. Prefix modifiers `cautious-` and `mars-` resolve through HeavyBall. Passing non-default `--storage` (`bfloat16`, `bf16+8`, `bf16+16`) to an optimizer without `storage_dtype`/`ecc` raises `ValueError`.
 
-## Empirical Highlights (CPU, `tol=0.08`, `workers=12`)
+## Empirical Highlights
 
-- **Unified 23-task optimizer matrix (family-weighted, 625 probes, zero dead/saturated/low-var flags)**:
+### Definitive 25-Task, 3-Seed, 12-Optimizer Frontier (`tol=0.05`, `confirm_stochastic=True`, `4,096` probes)
 
-| Candidate | Score | Eval [lo, hi] | 95% CI [lo, hi] |
-|---|---:|---|---|
-| `hb:SOAP` | **74.9** | [72.2, 77.6] | [60.6, 88.0] |
-| `hb:MARSAdamW` | **73.9** | [71.4, 76.5] | [62.0, 85.1] |
-| `AdamW` | **68.2** | [65.3, 71.1] | [55.2, 80.4] |
-| `hb:PSGDKron` | **60.8** | [58.0, 63.5] | [46.7, 73.6] |
-| `SGDM` | **60.6** | [57.8, 63.5] | [47.3, 73.9] |
-| `hb:Muon` | **56.6** | [53.7, 59.6] | [39.7, 73.1] |
-| `SGD` | **44.6** | [41.8, 47.3] | [29.3, 59.8] |
+Verified on both CPU and live **`4× RTX 4090`** CUDA hardware (`PyTorch 2.5.1+cu124`, `236 passed, 0 failed`; note that HeavyBall 4.0 declares `torch>=2.13`, and on `torch 2.5.1` `heavyball/kron.py:49` required a 1-line `(1 - beta).to(compute_dtype)` lerp cast shim for `PSGDKron` while the other 8 HeavyBall optimizers ran unmodified).
 
-  Family winners: `conditioning`=`hb:SOAP` (`91.7`), `geometry`=`hb:MARSAdamW` (`95.8`), `neural`=`hb:SOAP` (`86.2`, `hb:Muon` #2 at `75.6`; on `transformer_induction`, `hb:Muon` and `hb:SOAP` hit `[94, 100]` vs `AdamW` `[38, 44]` and `SGD` `[0, 6]`), `non_smooth`=`hb:SOAP` (`76.0`), `non_stationary`=`SGDM` (`75.0`), `stochastic`=`SGD` (`61.7`). Per-task spread ranges from `std=6.7` (`heavy_tail_noise`) to `std=40.1` (`layer_scale`), with `init_scale` and `transformer_induction` at `std=34.5`.
+| Candidate | Family-Weighted | Eval [lo, hi] | 95% CI [lo, hi] | Task-Weighted | HP% |
+|---|---:|---|---|---:|---:|
+| `hb:SOAP` | **70.7** | [69.0, 72.4] | [57.8, 83.0] | **71.8** | 3% |
+| `hb:MARSAdamW` | **69.8** | [68.1, 71.6] | [58.0, 80.0] | **67.8** | 3% |
+| `hb:LaProp` | **68.1** | [66.4, 69.8] | [56.0, 79.7] | **66.3** | 3% |
+| `hb:AdEMAMix` | **65.0** | [63.1, 66.8] | [52.7, 76.3] | **62.8** | 2% |
+| `AdamW` | **63.8** | [61.9, 65.6] | [51.9, 74.2] | **62.6** | 3% |
+| `SGDM` | **60.7** | [58.8, 62.7] | [48.3, 72.2] | **56.8** | 4% |
+| `hb:PSGDKron` | **57.7** | [56.1, 59.4] | [46.1, 69.8] | **58.0** | 3% |
+| `hb:NorMuon` | **54.5** | [52.9, 56.1] | [40.3, 68.0] | **56.1** | 3% |
+| `hb:Muon` | **54.2** | [52.6, 55.8] | [41.0, 68.0] | **55.2** | 3% |
+| `hb:ADOPT` | **51.4** | [49.7, 53.0] | [36.5, 66.5] | **49.5** | 2% |
+| `SGD` | **42.4** | [40.4, 44.4] | [28.5, 56.8] | **40.2** | 4% |
+| `hb:Lion` | **41.9** | [40.2, 43.6] | [30.5, 53.2] | **41.5** | 2% |
 
-- **LR schedules (5 tasks, 400 probes)**: Decay schedules improve every optimizer over `constant` by `+7.5` to `+13.7` pts:
-  - `AdamW`: `wsd` `55.6` > `linear`/`warmup_constant` `50.6` > `cosine` `49.4` > `constant` `41.9` (`warmup`/`wsd` lift `AdamW` on `transformer_induction` from `[38, 44]` to `[75, 81]`).
-  - `hb:SOAP`: `linear` `63.1` > `cosine` `58.1` > `wsd` `51.9` > `constant` `50.6` > `warmup_constant` `43.1`.
-  - `hb:Muon`: `cosine` `58.1` > `linear` `56.9` > `wsd` `54.4` > `constant` `45.6` > `warmup_constant` `40.6`.
-  - `SGD`: `cosine`/`linear` `39.4` > `wsd` `36.9` > `constant` `31.9` > `warmup_constant` `28.1`.
-  - Trade-off captured cleanly: decay boosts stochastic noise tasks (`heavy_tail_noise`: `[44, 50]` → `[88, 94]` for `hb:SOAP`), while hurting `continual_plasticity` (`[81, 88]` → `[12, 19]` on `cosine`).
+- **Zero flagged tasks** (`NONE` DEAD/SATURATED/LOW_VAR across all 25 tasks; `Std` spans `6.6` on `noisy_quadratic` to `39.4` on `init_scale` and `34.5` on `transformer_induction`).
+- **Per-family winners**: `conditioning`=`hb:SOAP` (`92.3`), `geometry`=`hb:LaProp`/`hb:MARSAdamW` (`93.8`), `neural`=`hb:SOAP` (`77.8`, ahead of `hb:Muon` `69.1` and `hb:NorMuon` `67.8`), `non_smooth`=`hb:LaProp` (`74.0`), `non_stationary`=`SGDM` (`73.4`), `stochastic`=`SGDM` (`56.5`, ahead of `SGD` `53.9` and `hb:PSGDKron` `51.5`).
+- **Deterministic pairwise separations** (family-weighted): `hb:SOAP` > `AdamW` (`+6.93`, `P=0.993`), `hb:SOAP` > `hb:PSGDKron` (`+12.95`, `P=0.981`), `hb:SOAP` > `hb:Muon` (`+16.49`, `95% CI=[+5.79, +28.42]`, `P=1.000`), `hb:LaProp` > `AdamW` (`+4.33`, `P=0.999`), `AdamW` > `hb:Muon` (`+9.56`, `P=0.982`), `SGDM` > `SGD` (`+18.37`, `95% CI=[+7.21, +29.42]`, `P=1.000`). True ties bracketed honestly: `hb:SOAP` vs `hb:MARSAdamW` (`+0.87`, `P=0.584`), `hb:Muon` vs `hb:NorMuon` (`-0.29`, `P=0.456`).
 
-- **HPO at equal budget (`budget=12`, 6 tasks, 336 probes)**: On `AdamW`, `cmaes` (`65.6`) == `zoom_sha` (`65.6`) > `hyperband` (`64.6`) > `tpe` (`62.5`) > `random` (`59.4`) > `sha` (`58.3`) > `sobol` (`57.3`). On `hb:SOAP`, `zoom_sha` (`75.0`) > `hyperband` (`74.0`) > `cmaes` (`72.9`) > `sha`/`tpe` (`69.8`) > `random` (`66.7`) > `sobol` (`64.6`). Doubling `hb:SOAP`'s default `zoom_sha` budget matched exactly (`71.9` vs `71.9`, `delta=+0.00`, `P=0.489`).
+### External Scale Validation — Real `10.75M`-Parameter GPT LM (`4× RTX 4090`, `amp_bf16`)
 
-- **Precisions, quantizations & HeavyBall 4.0 state ECC**:
-  - `precision_swamping`: `AdamW[float64]`/`[float32]`/`[amp_bf16]` (`100.0`) beat `AdamW[bfloat16]` (`71.9`, `+28.1`); `SGD[float32]`/`[amp_bf16]` (`59.4`) and `SGD[bf16_sr]` (`46.9`, `+37.5`) beat `SGD[bfloat16]` (`9.4`).
-  - `transformer_induction`: `AdamW[amp_bf16]`/`[float32]`/`[grad_fp8_e4m3]`/`[grad_int4]` hold `[38, 44]` while `AdamW[weight_int8]` drops to `[25, 31]`.
-  - HeavyBall 4.0 state storage/ECC (5 tasks): tuned `bf16+16` == `bf16+8` == `float32` (`76.9`) ≥ `bfloat16` (`74.4`); `TransferHPO` from `float32` matched `74.4` across `bf16+16`/`bf16+8`/`bfloat16` at 7.5–8× fewer `step_evals` (`13.3k–13.6k` vs `102.2k–109.8k`) with zero precision inversions.
+All 12 optimizers were trained on TinyShakespeare (`1.12M` chars, 90/10 split, 6-layer Pre-Norm Causal GPT with RMSNorm + SDPA + SwiGLU + tied LM head, `batch_size=32`, `seq_len=256`, `600` steps, cosine schedule, grad clip `1.0`, `wd=0.01`) with a 5-point log-spaced LR sweep per optimizer (`hb:Muon`/`hb:NorMuon` extended to `0.03, 0.1`, peaking cleanly at `0.01`):
 
-- **Racing (10 tasks)**: `full`, `rank`, and `best` produced identical optimizer orderings; `rank` saved `6.7%` probes (`6.2%` evals) and `best` saved `20.1%` probes (`18.1%` evals).
+| Optimizer | Best Val Loss (nats) | BPC | Best LR |
+|---|---:|---:|---:|
+| `hb:SOAP` | **1.5320** | 2.210 | `0.003` |
+| `hb:Muon` | **1.5398** | 2.221 | `0.01` |
+| `hb:NorMuon` | **1.5466** | 2.231 | `0.01` |
+| `hb:MARSAdamW` | **1.5749** | 2.272 | `0.001` |
+| `hb:AdEMAMix` | **1.5774** | 2.276 | `0.001` |
+| `AdamW` | **1.5833** | 2.284 | `0.001` |
+| `hb:LaProp` | **1.6076** | 2.319 | `0.001` |
+| `hb:PSGDKron` | **1.6403** | 2.366 | `0.003` |
+| `hb:ADOPT` | **1.9065** | 2.750 | `0.0003` |
+| `hb:Lion` | **1.9736** | 2.847 | `0.0003` |
+| `SGD` | **2.5132** | 3.626 | `0.1` |
+| `SGDM` | **2.5242** | 3.642 | `0.01` |
 
-- **Milestone 2 — Scale & Transformer Frontier (11 optimizers, 4 tasks, `confirm_stochastic=True`)**:
+- **Rank correlation vs `-gpt_val_loss` (`n=12`)**:
+  - `neural_6tasks`: **Spearman `ρ = +0.9371` (`p = 6.99e-6`), Kendall `τ = +0.8182` (`p = 4.41e-5`)**
+  - `transformer_2tasks` (`transformer_induction` + `zipf_transformer`): **Spearman `ρ = +0.8322` (`p = 7.85e-4`), Kendall `τ = +0.6364` (`p = 3.18e-3`)**
+  - Top individual task predictors: `attention_recall` (`+0.9226`), `transformer_induction` (`+0.8410`), `saddle` (`+0.8366`), `deep_chain` (`+0.8021`), `precision_swamping` (`+0.7905`), `sylvester_quadratic` (`+0.7754`), `continual_plasticity` (`+0.7622`), `ill_conditioned` (`+0.7527`), `zipf_transformer` (`+0.7321`), `kronecker_quadratic` (`+0.7183`).
+  - `overall_family` (`+0.5175`, `p=0.085`) and `overall_task` (`+0.5524`, `p=0.063`) reflect the intentionally orthogonal `stochastic`/`non_stationary` capabilities where `SGD`/`SGDM` remain competitive.
 
-| Candidate | Score | Eval [lo, hi] | 95% CI [lo, hi] | HP% |
-|---|---:|---|---|---:|
-| `hb:SOAP` | **60.9** | [57.8, 64.1] | [28.1, 93.8] | 3% |
-| `hb:PSGDKron` | **51.6** | [48.4, 54.7] | [25.0, 85.9] | 3% |
-| `hb:Muon` | **48.4** | [45.3, 51.6] | [15.6, 85.9] | 3% |
-| `hb:NorMuon` | **48.4** | [45.3, 51.6] | [15.6, 85.9] | 3% |
-| `hb:MARSAdamW` | **39.1** | [35.9, 42.2] | [21.9, 59.4] | 1% |
-| `AdamW` | **32.8** | [29.7, 35.9] | [18.8, 46.9] | 2% |
-| `hb:LaProp` | **32.8** | [29.7, 35.9] | [18.8, 46.9] | 2% |
-| `hb:Lion` | **20.3** | [17.2, 23.4] | [3.1, 37.5] | 1% |
-| `SGDM` | **17.2** | [14.1, 20.3] | [1.6, 35.9] | 1% |
-| `SGD` | **10.9** | [7.8, 14.1] | [3.1, 18.8] | 1% |
-| `hb:ADOPT` | **7.8** | [4.7, 10.9] | [0.0, 15.6] | 0% |
+### Stability & Adjacent Axes
 
-  Zero dead/saturated/low-var flags: `batch_size_scaling` (`std=9.2`, `SGDM` `[38, 44]` leads; `hb:Lion` `[0, 6]`), `zipf_transformer` (`std=14.2`, `AdamW`/`hb:SOAP` `[44, 50]` lead `hb:Muon`/`hb:NorMuon` `[38, 44]`), `transformer_induction` (`std=38.9`, `hb:Muon`/`hb:NorMuon`/`hb:PSGDKron`/`hb:SOAP` `[94, 100]` vs `AdamW` `[25, 31]` after held-out confirmation), `continual_plasticity` (`std=25.1`, `hb:SOAP` `[81, 88]`).
-
-- **Milestone 2 — Clipping, Weight Averaging & Weight Decay (`confirm_stochastic=True`)**:
-  - **Gradient clipping** (`heavy_tail_noise`, `gradient_spikes`, `transformer_induction`): `SGDM[clip:agc]` deterministically beats `SGDM[clip:none]` (`60.4` vs `54.2`, `+6.2`, `eval=[+2.1, +10.4]`, lifting `heavy_tail_noise` `[56, 62]` → `[75, 81]`); `SGD[clip:agc]` reaches `60.4` vs `56.2` (`+4.2`); naive `norm1` slightly hurts `SGDM` (`-5.2`) and `SGD` (`-3.1`); `hb:Muon` is invariant (`65.6` across all 4 clips).
-  - **Weight averaging vs `cosine`** (`AdamW` on `noisy_quadratic`, `heavy_tail_noise`, `correlated_noise`, `zipf_transformer`): every variant deterministically beats `ema:none` (`37.5`) — `AdamW@cosine` `64.1` (`+26.6`), `AdamW[ema:ema995]` `60.9` (`+23.4`, `correlated_noise` `[12, 19]` → `[62, 69]`), `AdamW[ema:swa]` `57.8` (`+20.3`), `AdamW[ema:ema99]` `50.0` (`+12.5`).
-  - **Tuned weight decay** (4 tasks): `AdamW[wd:tuned]` `37.5` vs `32.8` (`+4.7`), `hb:Muon[wd:tuned]` `51.6` vs `46.9` (`+4.7`), `hb:SOAP[wd:tuned]` `60.9` vs `60.9` (`+0.0`); all 3 paired CIs overlap zero at 4 tasks.
+- **Training-length & tuning-budget invariance (8 tasks, 12 optimizers)**:
+  - Baseline vs `2× steps`: **Spearman `ρ = 0.8671` (`p = 2.60e-4`), Kendall `τ = 0.6970` (`p = 9.74e-4`)**.
+  - Baseline vs `2× HPO` (`explore=40, zoom=20`): **Spearman `ρ = 0.8581` (`p = 3.55e-4`), Kendall `τ = 0.7176` (`p = 1.24e-3`)**.
+- **Live CUDA precision & wall-time (`4× RTX 4090`)**:
+  - `AdamW` across 9 presets (`precision_swamping`, `transformer_induction`, `zipf_transformer`): `amp_fp16`/`float32` `58.9` ≈ `amp_bf16`/`grad_fp8_e4m3`/`grad_int4` `57.8` > `weight_int8`/`bfloat16` `47.9` > `bf16_sr` `41.7` > `weight_int4` `2.1` (`weight_int8` drops `zipf_transformer` from `[44, 47]` to `[16, 19]`; `weight_int4` collapses to `[0, 6]`).
+  - Quality-at-wall-time (`max_trial_seconds=8.0` vs uncapped, 3 neural tasks): uncapped `hb:SOAP` `76.0` > `hb:Muon`/`hb:NorMuon`/`hb:PSGDKron` `61.5` > `hb:MARSAdamW` `44.8` > `AdamW` `38.5`; under a strict 8s eager-CUDA cap, `AdamW[8s]` retains `21.9` while HeavyBall eager Python overhead stops before finishing 1,024 steps (`0.0`).
+- **Throughput note**: For compact LightBench tasks in eager mode (`TORCHDYNAMO_DISABLE=1`), multi-core CPU is faster per worker than CUDA due to Python/kernel-launch overhead (128-step `transformer_induction` on EPYC 7542 vs RTX 4090: `hb:SOAP` `3.88s` vs `8.87s`, `hb:Muon` `4.85s` vs `11.95s`, identical metrics). Use CPU workers for compact suites and GPUs for large neural scale validations.
+- **LR schedules (5 tasks, 400 probes, CPU)**: Decay beats `constant` by `+7.5` to `+13.7` pts on every optimizer (`AdamW@wsd` `55.6` vs `41.9`, lifting `transformer_induction` `[38, 44]` → `[75, 81]`; `hb:SOAP@linear` `63.1` vs `50.6`; `hb:Muon@cosine` `58.1` vs `45.6`; `SGD@cosine`/`@linear` `39.4` vs `31.9`).
+- **Gradient clipping, weight averaging & weight decay (`confirm_stochastic=True`, CPU)**:
+  - `SGDM[clip:agc]` deterministically beats `SGDM[clip:none]` (`60.4` vs `54.2`, `+6.2`, `eval=[+2.1, +10.4]`, lifting `heavy_tail_noise` `[56, 62]` → `[75, 81]`); `SGD[clip:agc]` hits `60.4` vs `56.2` (`+4.2`); naive `norm1` slightly hurts `SGDM` (`-5.2`) and `SGD` (`-3.1`); `hb:Muon` is invariant (`65.6`).
+  - Weight averaging vs `cosine` (`AdamW`, 4 tasks): every variant deterministically beats `ema:none` (`37.5`) — `AdamW@cosine` `64.1` (`+26.6`), `AdamW[ema:ema995]` `60.9` (`+23.4`, `correlated_noise` `[12, 19]` → `[62, 69]`), `AdamW[ema:swa]` `57.8` (`+20.3`), `AdamW[ema:ema99]` `50.0` (`+12.5`).
+  - Tuned weight decay (4 tasks): `AdamW[wd:tuned]` `37.5` vs `32.8` (`+4.7`), `hb:Muon[wd:tuned]` `51.6` vs `46.9` (`+4.7`), `hb:SOAP[wd:tuned]` `60.9` vs `60.9` (`+0.0`); paired CIs overlap zero at 4 tasks.
+- **HPO at equal budget (`budget=12`, 6 tasks), state ECC & racing**:
+  - `AdamW`: `cmaes`/`zoom_sha` `65.6` > `hyperband` `64.6` > `tpe` `62.5` > `random` `59.4` > `sha` `58.3` > `sobol` `57.3`. `hb:SOAP`: `zoom_sha` `75.0` > `hyperband` `74.0` > `cmaes` `72.9` > `sha`/`tpe` `69.8` > `random` `66.7` > `sobol` `64.6`.
+  - `precision_swamping`: `AdamW[float64/float32/amp_bf16]` `100.0` vs `AdamW[bfloat16]` `71.9` (`+28.1`); `SGD[float32/amp_bf16]` `59.4` and `SGD[bf16_sr]` `46.9` (`+37.5`) vs `SGD[bfloat16]` `9.4`.
+  - HeavyBall 4.0 state ECC (5 tasks): tuned `bf16+16` == `bf16+8` == `float32` (`76.9`) ≥ `bfloat16` (`74.4`); `TransferHPO` from `float32` matches `74.4` at 7.5–8× fewer `step_evals` with zero precision inversions.
+  - Racing (10 tasks): `full`, `rank`, and `best` yield identical orderings (`rank`: `-6.7%` probes; `best`: `-20.1%` probes).
 
 ## License
 

@@ -339,6 +339,8 @@ def _worker_eval_probe(args: tuple[Any, ...]) -> ProbeRecord:
         max_trial_seconds,
     ) = args
     dev = torch.device(dev_str)
+    if dev.type == "cuda":
+        torch.cuda.set_device(dev.index if dev.index is not None else 0)
     with _cpu_single_thread(dev):
         template = get_template(task_name, d_next, dev, compute_dtype, seed)
         return evaluate_probe(
@@ -558,6 +560,8 @@ def run(
             free_devs = [f"cuda:{i % n_gpus}" for i in range(cfg.workers)]
     else:
         free_devs = [str(dev)] * cfg.workers
+    if dev.type == "cuda" and (not use_pool or dev.index is not None):
+        torch.cuda.set_device(dev.index if dev.index is not None else 0)
     executor: ProcessPoolExecutor | None = (
         ProcessPoolExecutor(max_workers=cfg.workers, mp_context=mp.get_context("spawn")) if use_pool else None
     )

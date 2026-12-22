@@ -194,3 +194,104 @@ def test_batch_size_scaling_effective_steps() -> None:
     )
     assert rec.steps_budget == 32
     assert rec.steps_used <= 32
+
+
+def test_cuda_all_tasks_precisions_modifiers_and_multi_gpu() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+
+    dev = torch.device("cuda:0")
+    torch.cuda.set_device(dev)
+
+    for task_name in TASKS:
+        task = lightbench.get_task(task_name)
+        max_draws = 32 if "sparse" in task.meta.tags else 1
+        for dt in DTYPES:
+            if dt not in ALL_DTYPES or dt not in task.meta.supported_dtypes:
+                continue
+            for diff in (0.0, 1.0):
+                tpl = task.build_template(diff, dev, dt, seed=1)
+                assert math.isfinite(tpl.init_metric), f"{task_name} {dtype_name(dt)} d={diff}: non-finite init"
+                replicas = tpl.spawn_replicas(2)
+                state = tpl.new_state(2)
+                gen = torch.Generator(device="cpu").manual_seed(7)
+                total_gn = 0.0
+                for draw in range(max_draws):
+                    for r in replicas:
+                        for p in r:
+                            p.grad = None
+                    batch = tpl.sample_batch(draw, gen)
+                    stacked = tuple(torch.stack([r[k] for r in replicas], dim=0) for k in range(len(replicas[0])))
+                    losses = tpl.loss_batch(stacked, batch, draw, state)
+                    assert losses.device.type == "cuda" and losses.dtype == dt
+                    assert torch.isfinite(losses).all(), f"{task_name} {dtype_name(dt)} d={diff}: non-finite loss"
+                    losses.sum().backward()
+                    total_gn = 0.0
+                    for r in replicas:
+                        for p in r:
+                            assert p.device.type == "cuda" and p.dtype == dt
+                            assert p.grad is not None and p.grad.device.type == "cuda" and p.grad.dtype == dt
+                            assert torch.isfinite(p.grad).all(), (
+                                f"{task_name} {dtype_name(dt)} d={diff}: non-finite grad"
+                            )
+                            total_gn += float(p.grad.float().norm().item())
+                    if total_gn > 0.0:
+                        break
+                assert total_gn > 0.0, f"{task_name} {dtype_name(dt)} d={diff}: zero grad on CUDA"
+
+    fixed = lightbench.FixedHPO({"lr": 0.05, "1mbeta1": 0.1, "1mbeta2": 0.01})
+    for pname in lightbench.available_precisions():
+        prec = lightbench.resolve_precision(pname)
+        tpl = get_template("ill_conditioned", 0.0, dev, prec.compute_dtype, seed=0)
+        opt = (
+            lightbench.resolve_optimizer("AdamW", fixed_kwargs={"eps": 1e-4})
+            if pname == "float16"
+            else lightbench.resolve_optimizer("AdamW")
+        )
+        rec = lightbench.evaluate_probe(opt, tpl, steps=32, hpo=fixed, precision=prec, check_every=16, seed=0)
+        assert math.isfinite(rec.best_metric), f"CUDA precision {pname} failed"
+
+    tpl_tr = get_template("transformer_induction", 0.0, dev, torch.float32, seed=0)
+    rec_mod = lightbench.evaluate_probe(
+        lightbench.resolve_optimizer("AdamW"),
+        tpl_tr,
+        steps=32,
+        hpo=fixed,
+        clip="agc",
+        ema="ema99",
+        schedule="wsd",
+        check_every=16,
+        seed=0,
+        confirm_stochastic=False,
+    )
+    assert math.isfinite(rec_mod.best_metric)
+
+    pytest.importorskip("heavyball")
+    tpl_mat = get_template("kronecker_quadratic", 0.0, dev, torch.float32, seed=0)
+    for opt_name, stor in (
+        ("hb:AdamW", "bf16+8"),
+        ("hb:SOAP", "float32"),
+        ("hb:Muon", "float32"),
+        ("hb:NorMuon", "float32"),
+        ("hb:PSGDKron", "float32"),
+    ):
+        rec_hb = lightbench.evaluate_probe(
+            lightbench.resolve_optimizer(opt_name, storage=stor),
+            tpl_mat,
+            steps=32,
+            hpo=lightbench.ZoomedSHAHPO(explore_configs=4, warm_configs=0, zoom_configs=0),
+            check_every=16,
+            seed=0,
+        )
+        assert math.isfinite(rec_hb.best_metric), f"CUDA HeavyBall {opt_name} ({stor}) failed"
+
+    if torch.cuda.device_count() >= 2:
+        res_mgpu = lightbench.run(
+            ["SGD", "AdamW"],
+            tasks=["ill_conditioned", "transformer_induction"],
+            device="cuda",
+            config=lightbench.RunConfig(mode="full", tol=0.45, step_scale=0.125, workers=2, verbose=False),
+        )
+        assert res_mgpu.statuses["SGD"] == "settled"
+        assert res_mgpu.statuses["AdamW"] == "settled"
+        assert len(res_mgpu.probes) >= 4
