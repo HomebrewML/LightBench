@@ -117,3 +117,37 @@ def test_cli_run_and_report_multi_axis(tmp_path: Path) -> None:
     rep_mod = runner.invoke(app, ["report", str(out_mod), "--clip", "norm1", "--ema", "ema99", "--group-by", "clip"])
     assert rep_mod.exit_code == 0, rep_mod.stdout
     assert "norm1" in rep_mod.stdout
+
+    out_lr = tmp_path / "bench_lr.jsonl"
+    res_lr = runner.invoke(
+        app,
+        [
+            "run",
+            "--opt",
+            "SGDM",
+            "--opt",
+            "AdamW",
+            "--hpo",
+            "sobol",
+            "--budget",
+            "4",
+            "--lr-only",
+            "--task",
+            "ill_conditioned",
+            "--seeds",
+            "2",
+            "--tol",
+            "0.45",
+            "--steps-scale",
+            "0.125",
+            "--device",
+            "cpu",
+            "--output",
+            str(out_lr),
+            "--quiet",
+        ],
+    )
+    assert res_lr.exit_code == 0, res_lr.stdout
+    aud = runner.invoke(app, ["audit", str(out_lr), "--markdown"])
+    assert aud.exit_code == 0, aud.stdout
+    assert "ill_conditioned" in aud.stdout and "Suite Summary" in aud.stdout

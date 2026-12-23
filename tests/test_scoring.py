@@ -232,3 +232,65 @@ def test_clip_ema_axes_hp_solve_rate_and_jsonl(tmp_path: Path) -> None:
     rating_norm1 = next(r for r in by_clip if r.group == "norm1")
     assert rating_norm1.hp_solve_rate == pytest.approx(0.5)
     assert "HP%" in loaded.format_table(by_clip)
+
+
+def test_benchmark_audit_reliability_redundancy_and_flags() -> None:
+    def _p_seed(cand: str, task: str, fam: str, seed: int, d: float, solved: bool) -> ProbeRecord:
+        base = _probe(cand, task, fam, "float32", d, solved)
+        return ProbeRecord(**{**base.to_dict(), "seed": seed, "tags": tuple(base.tags)})
+
+    probes: list[ProbeRecord] = []
+    # t_good: strong reliable separation across 4 candidates & 2 seeds (A=100, B=75, C=25, D=0).
+    for s in (0, 1):
+        probes.extend(
+            [
+                _p_seed("A", "t_good", "f1", s, 1.0, True),
+                _p_seed("B", "t_good", "f1", s, 0.75, True),
+                _p_seed("B", "t_good", "f1", s, 0.75, False),
+                _p_seed("C", "t_good", "f1", s, 0.25, True),
+                _p_seed("C", "t_good", "f1", s, 0.25, False),
+                _p_seed("D", "t_good", "f1", s, 0.0, False),
+            ]
+        )
+        # t_dup: identical ranking to t_good -> triggers redundant_pairs!
+        probes.extend(
+            [
+                _p_seed("A", "t_dup", "f1", s, 1.0, True),
+                _p_seed("B", "t_dup", "f1", s, 0.75, True),
+                _p_seed("B", "t_dup", "f1", s, 0.75, False),
+                _p_seed("C", "t_dup", "f1", s, 0.25, True),
+                _p_seed("C", "t_dup", "f1", s, 0.25, False),
+                _p_seed("D", "t_dup", "f1", s, 0.0, False),
+            ]
+        )
+        # t_sat: everyone solves 1.0 -> SATURATED + LOW_VAR.
+        for c in ("A", "B", "C", "D"):
+            probes.append(_p_seed(c, "t_sat", "f2", s, 1.0, True))
+
+    # t_noisy: flipped rankings between seed 0 and seed 1 -> LOW_ICC.
+    probes.extend(
+        [
+            _p_seed("A", "t_noisy", "f2", 0, 1.0, True),
+            _p_seed("A", "t_noisy", "f2", 1, 0.0, False),
+            _p_seed("B", "t_noisy", "f2", 0, 0.0, False),
+            _p_seed("B", "t_noisy", "f2", 1, 1.0, True),
+            _p_seed("C", "t_noisy", "f2", 0, 1.0, True),
+            _p_seed("C", "t_noisy", "f2", 1, 0.0, False),
+            _p_seed("D", "t_noisy", "f2", 0, 0.0, False),
+            _p_seed("D", "t_noisy", "f2", 1, 1.0, True),
+        ]
+    )
+
+    res = BenchmarkResult(probes)
+    aud = res.audit(redundancy_threshold=0.90)
+    by_task = {t.task: t for t in aud.tasks}
+    assert by_task["t_good"].icc is not None and by_task["t_good"].icc > 0.95
+    assert by_task["t_good"].flags == ()
+    assert "SATURATED" in by_task["t_sat"].flags
+    assert "LOW_VAR" in by_task["t_sat"].flags
+    assert "LOW_ICC" in by_task["t_noisy"].flags
+    assert any({a, b} == {"t_good", "t_dup"} and r > 0.99 for a, b, r in aud.redundant_pairs)
+    assert aud.effective_rank > 0.0
+    assert aud.single_seed_rho is not None
+    txt = aud.format_report(markdown=True)
+    assert "Suite Summary" in txt and "t_good" in txt and "LOW_ICC" in txt

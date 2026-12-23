@@ -666,3 +666,9 @@ class BenchmarkResult:
                     row.append(f"[{s.lo:3.0f},{s.hi:3.0f}]")
             rows.append(row)
         return _format_markdown_or_text(headers, rows, markdown)
+
+    def audit(self, *, redundancy_threshold: float = 0.90) -> Any:
+        """Run self-auditing diagnostics (ICC, SNR, saturation, redundancy, effective rank)."""
+        from lightbench.audit import audit_result
+
+        return audit_result(self, redundancy_threshold=redundancy_threshold)

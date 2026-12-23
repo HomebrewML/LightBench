@@ -5,6 +5,7 @@ import os
 # HeavyBall 4.0 invokes torch.compile/inductor on tiny models unless disabled; eager is far faster here.
 os.environ.setdefault("TORCHDYNAMO_DISABLE", "1")
 
+from lightbench.audit import BenchmarkAudit, TaskAudit, audit_result  # noqa: E402
 from lightbench.hpo import (  # noqa: E402
     HPO,
     FixedHPO,
@@ -68,6 +69,7 @@ from lightbench.types import (  # noqa: E402
 __all__ = [
     "ALL_DTYPES",
     "BatchedTemplate",
+    "BenchmarkAudit",
     "BenchmarkResult",
     "Candidate",
     "CellKey",
@@ -91,6 +93,7 @@ __all__ = [
     "SpaceDim",
     "SuccessiveHalvingHPO",
     "Task",
+    "TaskAudit",
     "TaskMeta",
     "TaskState",
     "TaskSuite",
@@ -98,6 +101,7 @@ __all__ = [
     "TrialEvaluator",
     "TrialResult",
     "ZoomedSHAHPO",
+    "audit_result",
     "available",
     "available_clips",
     "available_emas",

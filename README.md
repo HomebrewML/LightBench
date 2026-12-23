@@ -7,7 +7,7 @@ LightBench 2.0 is built on four composable primitives:
 1. **`Task`** — a continuous difficulty curve `d ∈ [0, 1]` (score `0..100`) with exact finite minimizers, batched replica execution, held-out stochastic confirmation (`confirm_stochastic=True`), and multi-dtype support (`float64`, `float32`, `bfloat16`, `float16`).
 2. **`Candidate = OptimizerSpec × HPO × PrecisionSpec × ScheduleSpec × ClipSpec × EMASpec`** — decouples the optimizer (including state `storage`/ECC and optional `--tune-wd`), hyperparameter search algorithm, numeric/quantization format, LR schedule, gradient clipping, and weight averaging so any axis can be swept cleanly at fixed settings, step budget, or wall-time cap (`--max-trial-seconds`).
 3. **`Runner`** — global-efficiency adaptive bisection across `(candidate, task, seed)` cells with `ProcessPoolExecutor(spawn)` dynamic `FIRST_COMPLETED` scheduling (CPU and multi-GPU `cuda:{i}` dispatch), dominance pruning (`rank` / `best` / `full`), `TransferHPO` dependency gating, and resumable JSONL v2.1 caching.
-4. **`BenchmarkResult`** — separates deterministic *evaluation uncertainty* (`Eval [lo, hi]`, shrinking to `0` as bisection converges) from *task-sampling uncertainty* (`95% CI [lo, hi]`, paired bootstrap), tracks hyperparameter basin width (`HP%`, `configs_solved / configs_tried`), and provides tie-symmetric pairwise comparisons (`P(A>B) + P(B>A) = 1`) and post-hoc filtering/grouping across every axis.
+4. **`BenchmarkResult`** — separates deterministic *evaluation uncertainty* (`Eval [lo, hi]`, shrinking to `0` as bisection converges) from *task-sampling uncertainty* (`95% CI [lo, hi]`, paired bootstrap), tracks hyperparameter basin width (`HP%`, `configs_solved / configs_tried`), provides tie-symmetric pairwise comparisons (`P(A>B) + P(B>A) = 1`) and post-hoc filtering/grouping across every axis, and includes first-class **self-auditing** (`result.audit()` / `lightbench audit`) for per-task reliability (`ICC`, `SeedSD`, `SNR`), saturation, inversion rate, task redundancy, and effective rank.
 
 ## Installation
 
@@ -29,10 +29,15 @@ lightbench precisions
 lightbench schedules
 lightbench modifiers
 
-# 1. Race optimizers
+# 1. Race optimizers (full active HP space, or add --lr-only for 1D LR-only drop-in evaluation)
 lightbench run \
-  --opt SGD --opt SGDM --opt AdamW --opt hb:SOAP --opt hb:MARSAdamW \
+  --opt SGD --opt SGDM --opt AdamW --opt hb:SOAP --opt hb:CautiousAdamW \
   --mode rank --tol 0.05 --workers 8 --output opts.jsonl --matrix
+
+# 1b. Fair 1D LR-only baseline (keeps native optimizer betas/momentum/preconditioner defaults)
+lightbench run \
+  --opt SGD --opt SGDM --opt RMSprop --opt AdamW --opt hb:SOAP --opt hb:Muon \
+  --lr-only --budget 12 --workers 8 --output lr_only.jsonl
 
 # 2. Compare HPO algorithms at an equal step-eval budget (12 full-run equivalents)
 lightbench run \
@@ -66,9 +71,10 @@ lightbench run \
   --hpo zoom_sha --hpo "transfer:hb:AdamW[float32]" \
   --workers 8 --output storage.jsonl
 
-# Slice, group, and compare saved JSONL logs without re-running
+# Slice, group, compare, and self-audit saved JSONL logs without re-running
 lightbench report opts.jsonl --group-by family --markdown
 lightbench report opts.jsonl --compare hb:SOAP,AdamW
+lightbench audit opts.jsonl --markdown
 lightbench report prec.jsonl --group-by precision --matrix
 lightbench report sched.jsonl --group-by schedule --matrix
 lightbench report mods.jsonl --group-by clip --matrix
@@ -106,6 +112,7 @@ result = lightbench.run(
 )
 
 print(result.format_table(result.aggregate(group_by="schedule"), markdown=True))
+print(result.audit().format_report(markdown=True))
 print(
     result.filter(optimizers=["AdamW"], clips=["none"], emas=["none"]).compare(
         "AdamW[amp_bf16,clip:none,ema:none]@wsd/zoom_sha",
@@ -142,9 +149,10 @@ All 25 tasks support `float64`, `float32`, `bfloat16`, and `float16` with finite
 - **Evaluation rigor & scaling**:
   - **Held-out stochastic confirmation** (`--confirm-stochastic`, on by default): passing stochastic configs are re-run on an unseen seed (`seed + 100_003`) to reject best-of-`N` winner's-curse lucky draws before marking a difficulty solved.
   - **Basin-width tracking (`HP%`)**: `ProbeRecord.configs_solved / configs_tried` aggregates to `Rating.hp_solve_rate` (`HP%` column in `format_table`).
-  - **Weight-decay tuning (`--tune-wd`)** & **per-probe wall-time budget (`--max-trial-seconds`)**: optionally append `weight_decay ∈ [1e-5, 1e-1]` (log) to HPO search spaces or cap individual probes for GPU quality-at-wall-time sweeps.
+  - **Fair tuning axes (`--lr-only`, `--tune-wd`) & wall-time budget (`--max-trial-seconds`)**: `--lr-only` restricts every optimizer to a 1D `lr` sweep while preserving native `betas`/preconditioner defaults (and `momentum=0.9` for `SGDM`); `--tune-wd` appends `weight_decay ∈ [1e-5, 1e-1]` (log); `--max-trial-seconds` caps individual probes for explicit wall-time-constrained sweeps (leave unset for step-budget capability evaluations).
+  - **Self-auditing (`lightbench audit` / `BenchmarkResult.audit()`)**: computes per-task `OptSD`, `SeedSD`, `SNR`, `ICC(1,k)`, `SeedRho`, ceiling/floor saturation, monotonicity inversion rate, pairwise task redundancy (`|ρ| ≥ 0.90`), spectral effective rank, and single-seed vs multi-seed rank stability.
   - **Multi-GPU worker dispatch**: with `--device cuda --workers N`, `Runner` dispatches parallel spawn workers round-robin across `cuda:{i % device_count()}`.
-- **Built-in HPOs**: `zoom_sha` (default: warm-start + Sobol SHA + local zoom SHA, scaling budget with active hyperparameter dimension), `sha`, `hyperband`, `sobol`, `random`, `tpe`, `cmaes`, `gp`, `fixed`, and `transfer:<source>` (reuses hyperparameters tuned by `<source>` at matching/nearest difficulty).
+- **Built-in HPOs**: `zoom_sha` (default: 2-bracket crossover-safe Hyperband + local zoom — warm starts at `(1/4, 1.0)`, broad Sobol at `(1/16, 1/4, 1/2, 1.0)`, and only if unsolved a conservative `(1/2, 1.0)` rescue bracket combining LR backoff `0.5×/0.25×/2×`, local zoom, and a fresh Sobol safety net so late-blooming trajectories like `rosenbrock` valleys or lower-LR constant-step optima are not killed at early rungs), `sha`, `hyperband`, `sobol`, `random`, `tpe`, `cmaes`, `gp`, `fixed`, and `transfer:<source>`.
 - **Racing modes**: `rank` (prunes candidates whose deterministic `[lo, hi]` interval is strictly separated and below the leader), `best` (retains candidates competing for top-`k` with `--top-k`), `full` (bisects every cell to `--tol`).
 - **Dual uncertainty**: `Eval [lo, hi]` tracks remaining bisection uncertainty; `95% CI [lo, hi]` tracks paired bootstrap task-sampling uncertainty. `format_table` reports both alongside probe count, `HP%`, `step_evals`, and wall time.
 - **Active search spaces**: `OptimizerSpec.active_space()` inspects HeavyBall 4.0 `Route.when(ParamInfo(p))` so phantom dimensions (e.g. `1mbeta2` on pure-2D `Muon`/`NorMuon`, or preconditioner params on 1D vector tasks) are dropped automatically.
@@ -195,53 +203,84 @@ Note: Bare `"Muon"` resolves to `heavyball.Muon` (routes 2D→Muon, 1D→AdamW);
 
 ## Empirical Highlights
 
-### Definitive 25-Task, 3-Seed, 12-Optimizer Frontier (`tol=0.05`, `confirm_stochastic=True`, `4,096` probes)
+### Definitive 18-Optimizer × 25-Task × 3-Seed Frontier (`ZoomedSHAHPO` v2, `tol=0.05`, `confirm_stochastic=True`, `5,964` probes)
 
-Verified on both CPU and live **`4× RTX 4090`** CUDA hardware (`PyTorch 2.5.1+cu124`, `236 passed, 0 failed`; note that HeavyBall 4.0 declares `torch>=2.13`, and on `torch 2.5.1` `heavyball/kron.py:49` required a 1-line `(1 - beta).to(compute_dtype)` lerp cast shim for `PSGDKron` while the other 8 HeavyBall optimizers ran unmodified).
+Verified locally on CPU (`238 passed, 1 skipped`) and live on **`4× RTX 4090`** CUDA (`PyTorch 2.5.1+cu124`, `239 passed, 0 failed`; note that HeavyBall 4.0 declares `torch>=2.13`, and on `torch 2.5.1` `heavyball/kron.py:49` required a 1-line `(1 - beta).to(compute_dtype)` lerp cast shim for `PSGDKron` while all other HeavyBall optimizers ran unmodified).
 
-| Candidate | Family-Weighted | Eval [lo, hi] | 95% CI [lo, hi] | Task-Weighted | HP% |
-|---|---:|---|---|---:|---:|
-| `hb:SOAP` | **70.7** | [69.0, 72.4] | [57.8, 83.0] | **71.8** | 3% |
-| `hb:MARSAdamW` | **69.8** | [68.1, 71.6] | [58.0, 80.0] | **67.8** | 3% |
-| `hb:LaProp` | **68.1** | [66.4, 69.8] | [56.0, 79.7] | **66.3** | 3% |
-| `hb:AdEMAMix` | **65.0** | [63.1, 66.8] | [52.7, 76.3] | **62.8** | 2% |
-| `AdamW` | **63.8** | [61.9, 65.6] | [51.9, 74.2] | **62.6** | 3% |
-| `SGDM` | **60.7** | [58.8, 62.7] | [48.3, 72.2] | **56.8** | 4% |
-| `hb:PSGDKron` | **57.7** | [56.1, 59.4] | [46.1, 69.8] | **58.0** | 3% |
-| `hb:NorMuon` | **54.5** | [52.9, 56.1] | [40.3, 68.0] | **56.1** | 3% |
-| `hb:Muon` | **54.2** | [52.6, 55.8] | [41.0, 68.0] | **55.2** | 3% |
-| `hb:ADOPT` | **51.4** | [49.7, 53.0] | [36.5, 66.5] | **49.5** | 2% |
-| `SGD` | **42.4** | [40.4, 44.4] | [28.5, 56.8] | **40.2** | 4% |
-| `hb:Lion` | **41.9** | [40.2, 43.6] | [30.5, 53.2] | **41.5** | 2% |
+| Candidate | Overall (Family) | Eval [lo, hi] | 95% CI [lo, hi] | Cond | Geom | Neural | NonSm | NonSt | Stoch | HP% |
+|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `hb:SOAP` | **78.6** | [76.9, 80.3] | [67.8, 88.0] | **93.0** | 95.3 | **79.9** | 75.0 | 72.4 | 55.9 | 3% |
+| `RMSprop` | **77.8** | [75.8, 79.7] | [65.0, 88.5] | 85.7 | 94.6 | 58.6 | **83.5** | **84.6** | 59.5 | 4% |
+| `hb:CautiousAdamW` | **77.0** | [75.0, 78.9] | [65.9, 86.8] | 88.2 | 93.4 | 63.0 | 83.2 | 75.0 | 59.2 | 3% |
+| `hb:ScheduleFree` | **75.5** | [74.0, 77.1] | [63.4, 85.5] | 80.3 | 83.5 | 48.5 | **83.5** | 81.5 | **75.9** | 4% |
+| `hb:LaProp` | **74.9** | [73.1, 76.8] | [63.2, 85.3] | 86.2 | 95.1 | 60.6 | 76.4 | 72.9 | 58.4 | 3% |
+| `hb:MARSAdamW` | **74.3** | [72.5, 76.2] | [63.6, 84.3] | 87.6 | 93.1 | 57.8 | 79.0 | 75.0 | 53.6 | 3% |
+| `hb:AdEMAMix` | **73.9** | [72.1, 75.7] | [63.0, 83.5] | 84.6 | 91.7 | 61.3 | 79.2 | 75.0 | 51.8 | 3% |
+| `AdamW` | **71.6** | [69.6, 73.5] | [60.1, 81.6] | 83.8 | 84.5 | 58.0 | 77.4 | 69.8 | 55.8 | 3% |
+| `hb:Muon` | **69.6** | [67.9, 71.3] | [57.7, 81.4] | 75.3 | **96.5** | 70.7 | 76.2 | 46.9 | 52.2 | 3% |
+| `hb:NorMuon` | **69.4** | [67.7, 71.1] | [57.0, 80.9] | 75.6 | 96.2 | 70.7 | 74.8 | 46.9 | 52.2 | 3% |
+| `hb:PSGDKron` | **69.2** | [67.5, 70.9] | [57.1, 80.5] | 81.9 | 82.1 | 71.7 | 58.5 | 66.4 | 54.6 | 3% |
+| `SGDM` | **64.3** | [62.3, 66.3] | [51.9, 76.3] | 64.8 | 77.3 | 33.9 | 73.1 | 74.5 | 62.4 | 4% |
+| `NAdam` | **60.1** | [58.1, 62.1] | [48.3, 71.8] | 57.7 | 56.8 | 56.2 | 72.4 | 64.1 | 53.5 | 2% |
+| `hb:ADOPT` | **58.0** | [56.4, 59.7] | [42.5, 72.2] | 75.8 | 95.0 | 36.8 | 21.0 | 78.9 | 40.7 | 2% |
+| `Adagrad` | **57.5** | [55.7, 59.3] | [43.9, 71.3] | 72.7 | 36.6 | 44.3 | 72.6 | 61.7 | 57.2 | 5% |
+| `hb:Lion` | **56.7** | [55.1, 58.4] | [45.2, 68.0] | 62.8 | 57.8 | 52.3 | 55.4 | 57.8 | 54.3 | 2% |
+| `SGD` | **45.0** | [43.2, 46.8] | [31.1, 58.4] | 38.4 | 32.1 | 28.7 | 56.8 | 54.9 | 59.2 | 4% |
+| `LBFGS` | **44.0** | [42.5, 45.6] | [30.2, 57.8] | 66.9 | 80.0 | 14.8 | 49.0 | 9.6 | 44.0 | 4% |
 
-- **Zero flagged tasks** (`NONE` DEAD/SATURATED/LOW_VAR across all 25 tasks; `Std` spans `6.6` on `noisy_quadratic` to `39.4` on `init_scale` and `34.5` on `transformer_induction`).
-- **Per-family winners**: `conditioning`=`hb:SOAP` (`92.3`), `geometry`=`hb:LaProp`/`hb:MARSAdamW` (`93.8`), `neural`=`hb:SOAP` (`77.8`, ahead of `hb:Muon` `69.1` and `hb:NorMuon` `67.8`), `non_smooth`=`hb:LaProp` (`74.0`), `non_stationary`=`SGDM` (`73.4`), `stochastic`=`SGDM` (`56.5`, ahead of `SGD` `53.9` and `hb:PSGDKron` `51.5`).
-- **Deterministic pairwise separations** (family-weighted): `hb:SOAP` > `AdamW` (`+6.93`, `P=0.993`), `hb:SOAP` > `hb:PSGDKron` (`+12.95`, `P=0.981`), `hb:SOAP` > `hb:Muon` (`+16.49`, `95% CI=[+5.79, +28.42]`, `P=1.000`), `hb:LaProp` > `AdamW` (`+4.33`, `P=0.999`), `AdamW` > `hb:Muon` (`+9.56`, `P=0.982`), `SGDM` > `SGD` (`+18.37`, `95% CI=[+7.21, +29.42]`, `P=1.000`). True ties bracketed honestly: `hb:SOAP` vs `hb:MARSAdamW` (`+0.87`, `P=0.584`), `hb:Muon` vs `hb:NorMuon` (`-0.29`, `P=0.456`).
+- **Benchmark self-audit (`lightbench audit`)**: **`mean_ICC = 0.821`**, **`mean_SNR = 3.84`** (`4.33` on shared 12 optimizers, up `+77%` from `2.45` on single-bracket SHA), **`mean_Inv = 0.00%`** (zero monotonicity inversions across all 1,350 cells), **`effective_rank = 5.97 / 18`** (`PC1=38.6%, PC2=57.4%, PC3=73.2%, PC4=85.1%, PC5=90.0%, PC6=93.8%`), **`single_seed_rho = 0.9752`**.
+- **2-bracket crossover fix (`ZoomedSHAHPO` v1 → v2, shared 12 opts × 3 seeds)**: `rosenbrock` ICC jumped **`0.11 → 0.85`** (`0.90` on 18 opts; `SeedSD 26.70 → 8.41`), `layer_scale` **`0.65 → 0.94`** (`SeedSD 20.90 → 7.62`), `ill_conditioned` **`0.87 → 1.00`** (`SeedSD 10.07 → 0.26`), `kronecker_quadratic` **`0.79 → 0.89`** (`0.91` on 18 opts), and `deep_chain` **`0.54 → 0.76`**.
+- **Per-family capability differentiation**: No single optimizer wins every axis — `hb:SOAP` wins `conditioning` (`93.0`) and `neural` (`79.9`), `hb:Muon`/`hb:NorMuon` win `geometry` (`96.5`/`96.2`), `hb:ScheduleFree` dominates `stochastic` (`75.9`, `+13.5` over `SGDM` `62.4`), and `RMSprop` (when its `momentum`/`alpha` are tuned) leads `non_stationary` (`84.6`) and ties `hb:ScheduleFree` on `non_smooth` (`83.5`).
 
-### External Scale Validation — Real `10.75M`-Parameter GPT LM (`4× RTX 4090`, `amp_bf16`)
+### Cross-Architecture Real-World GPU Scale Validation (`n=17` Optimizers, `4× RTX 4090`, `amp_bf16`)
 
-All 12 optimizers were trained on TinyShakespeare (`1.12M` chars, 90/10 split, 6-layer Pre-Norm Causal GPT with RMSNorm + SDPA + SwiGLU + tied LM head, `batch_size=32`, `seq_len=256`, `600` steps, cosine schedule, grad clip `1.0`, `wd=0.01`) with a 5-point log-spaced LR sweep per optimizer (`hb:Muon`/`hb:NorMuon` extended to `0.03, 0.1`, peaking cleanly at `0.01`):
+All 17 stochastic optimizers (all except `LBFGS`) were trained with interior-verified 5-point LR sweeps (zero edge-clipped optima) on two distinct real-world architectures:
+1. **`10.75M`-parameter Causal GPT LM** (TinyShakespeare `1.12M` chars, 6-layer RMSNorm + SDPA + SwiGLU + tied head, `bs=32`, `seq_len=256`, `600` steps, `wd=0.01`, cosine LR).
+2. **`11.17M`-parameter Pre-Act ResNet-18** (CIFAR-10 50k/10k, random crop + horizontal flip, `bs=1024`, `16` epochs / `768` steps, `wd=5e-4`, 1-epoch warmup + cosine LR).
 
-| Optimizer | Best Val Loss (nats) | BPC | Best LR |
-|---|---:|---:|---:|
-| `hb:SOAP` | **1.5320** | 2.210 | `0.003` |
-| `hb:Muon` | **1.5398** | 2.221 | `0.01` |
-| `hb:NorMuon` | **1.5466** | 2.231 | `0.01` |
-| `hb:MARSAdamW` | **1.5749** | 2.272 | `0.001` |
-| `hb:AdEMAMix` | **1.5774** | 2.276 | `0.001` |
-| `AdamW` | **1.5833** | 2.284 | `0.001` |
-| `hb:LaProp` | **1.6076** | 2.319 | `0.001` |
-| `hb:PSGDKron` | **1.6403** | 2.366 | `0.003` |
-| `hb:ADOPT` | **1.9065** | 2.750 | `0.0003` |
-| `hb:Lion` | **1.9736** | 2.847 | `0.0003` |
-| `SGD` | **2.5132** | 3.626 | `0.1` |
-| `SGDM` | **2.5242** | 3.642 | `0.01` |
+| Optimizer | 10.75M GPT Val Loss (BPC) | GPT Rank | 11.17M ResNet-18 Test Acc (Loss) | ResNet Rank | LightBench `neural` | LightBench `--lr-only` |
+|---|---:|---:|---:|---:|---:|---:|
+| `hb:SOAP` | **1.5320** (2.210) | 1 | **92.00%** (0.2938) | 1 | **79.9** | **68.2** |
+| `hb:Muon` | **1.5398** (2.221) | 2 | **91.20%** (0.2774) | 4 | 70.7 | 63.2 |
+| `hb:NorMuon` | **1.5466** (2.231) | 3 | **91.12%** (0.2813) | 5 | 70.7 | 64.4 |
+| `hb:CautiousAdamW` | **1.5492** (2.235) | 4 | **91.53%** (**0.2695**) | 3 | 63.0 | 65.9 |
+| `hb:MARSAdamW` | **1.5749** (2.272) | 5 | 91.04% (0.2833) | 7 | 57.8 | 63.5 |
+| `hb:AdEMAMix` | **1.5774** (2.276) | 6 | 90.74% (0.2836) | 12 | 61.3 | 57.6 |
+| `AdamW` | **1.5833** (2.284) | 7 | 90.94% (0.2789) | 8 | 58.0 | 62.0 |
+| `hb:LaProp` | **1.6076** (2.319) | 8 | 90.77% (0.2795) | 11 | 60.6 | 64.1 |
+| `hb:PSGDKron` | **1.6403** (2.366) | 9 | **91.73%** (0.2827) | 2 | 71.7 | 62.2 |
+| `hb:ScheduleFree` | 1.8028 (2.601) | 10 | 89.74% (0.3352) | 13 | 48.5 | 62.6 |
+| `hb:ADOPT` | 1.9065 (2.750) | 11 | 91.10% (0.2878) | 6 | 36.8 | 48.8 |
+| `hb:Lion` | 1.9736 (2.847) | 12 | 87.82% (0.3847) | 15 | 52.3 | 45.6 |
+| `NAdam` | 2.4068 (3.472) | 13 | 90.85% (0.2841) | 10 | 56.2 | 52.3 |
+| `RMSprop` | 2.4273 (3.502) | 14 | 88.53% (0.3463) | 14 | 58.6 | 49.8 |
+| `Adagrad` | 2.4389 (3.519) | 15 | 87.36% (0.3744) | 17 | 44.3 | 57.4 |
+| `SGD` | 2.5132 (3.626) | 16 | 87.48% (0.3731) | 16 | 28.7 | 44.9 |
+| `SGDM` | 2.5242 (3.642) | 17 | 90.88% (0.2766) | 9 | 33.9 | 58.1 |
 
-- **Rank correlation vs `-gpt_val_loss` (`n=12`)**:
-  - `neural_6tasks`: **Spearman `ρ = +0.9371` (`p = 6.99e-6`), Kendall `τ = +0.8182` (`p = 4.41e-5`)**
-  - `transformer_2tasks` (`transformer_induction` + `zipf_transformer`): **Spearman `ρ = +0.8322` (`p = 7.85e-4`), Kendall `τ = +0.6364` (`p = 3.18e-3`)**
-  - Top individual task predictors: `attention_recall` (`+0.9226`), `transformer_induction` (`+0.8410`), `saddle` (`+0.8366`), `deep_chain` (`+0.8021`), `precision_swamping` (`+0.7905`), `sylvester_quadratic` (`+0.7754`), `continual_plasticity` (`+0.7622`), `ill_conditioned` (`+0.7527`), `zipf_transformer` (`+0.7321`), `kronecker_quadratic` (`+0.7183`).
-  - `overall_family` (`+0.5175`, `p=0.085`) and `overall_task` (`+0.5524`, `p=0.063`) reflect the intentionally orthogonal `stochastic`/`non_stationary` capabilities where `SGD`/`SGDM` remain competitive.
+- **Inter-architecture ceiling (`10.75M` GPT vs `11.17M` ResNet-18 CIFAR-10, `n=17`)**: Spearman **`ρ = +0.7206` (`p = 1.10e-3`), Kendall `τ = +0.5588`** (reflecting real domain differences such as `SGDM` jumping from `#17` on GPT to `#9` `90.88%` on ResNet-18).
+- **LightBench 2.0 predictive power across BOTH real architectures (`n=17`)**:
+  - `family_neural` (6 tasks): **`ρ = +0.8155` (`p = 6.63e-5`, `τ = +0.6421`)** vs 10.75M GPT, and **`ρ = +0.6879` (`p = 2.27e-3`)** vs 11.17M ResNet-18 Acc.
+  - `--lr-only` (`budget=12`, all 25 tasks): **`ρ = +0.7966` (`p = 1.30e-4`)** vs 10.75M GPT, **`ρ = +0.6887` (`p = 2.23e-3`)** vs ResNet-18 Acc, and **`ρ = +0.6005` (`p = 1.08e-2`)** vs ResNet-18 Loss.
+  - `transformer_2tasks`: **`ρ = +0.7922` (`p = 1.50e-4`)** vs GPT, **`ρ = +0.6769` (`p = 2.84e-3`)** vs ResNet-18 Acc.
+  - `family_geometry`: **`ρ = +0.7623` (`p = 3.75e-4`)** vs GPT, **`ρ = +0.6152` (`p = 8.58e-3`)** vs ResNet-18 Acc.
+  - Top individual task predictors across BOTH architectures: `kronecker_quadratic` (`+0.8663` GPT / `+0.7448` ResNet-18), `sylvester_quadratic` (`+0.8403` / `+0.7334`), `precision_swamping` (`+0.8265` / `+0.7202`), `transformer_induction` (`+0.8111` / `+0.7383`), `attention_recall` (`+0.7914` / `+0.6548`), `deep_chain` (`+0.7215` / `+0.5632`), `rosenbrock` (`+0.6490` / `+0.6009`).
+  - `non_smooth`, `non_stationary`, and `stochastic` families remain intentionally orthogonal to clean deterministic/low-noise neural training (`ρ ∈ [-0.42, +0.38]`), motivating per-family profiles over a single scalar.
+
+### Methodological Ablations, Baseline Ladder & Scalability
+
+- **Held-out stochastic confirmation (`confirm_stochastic` True vs False, 6 stochastic tasks × 8 opts × 3 seeds = 144 cells)**:
+  - Disabling confirmation inflates stochastic-task scores by **`+8.55` pts** on average (`+43.2` pts on `batch_size_scaling`, `+5.3` pts on `zipf_transformer`), with **`27.8%`** of cells inflated by >5 pts (`21.5%` by >10 pts), while held-out confirmation adds only **`+3.9%`** total `step_evals`.
+- **Fair Baseline Ladder (18 optimizers × 25 tasks)**:
+  - **Untuned textbook defaults (`FixedHPO`)** collapse almost all adaptive optimizers (`AdamW 3.7`, `RMSprop 5.7`, `hb:CautiousAdamW 5.7`, `hb:SOAP 23.2` vs `LBFGS 44.8`, `hb:Muon 42.3`) and have **zero correlation** with tuned capability (`ρ = +0.0227, p = 0.929`).
+  - **1D `--lr-only` (`budget=12`)** adds `+41` to `+60` pts across optimizers (`hb:SOAP 68.2`, `hb:CautiousAdamW 65.9`, `hb:NorMuon 64.4`, `hb:LaProp 64.1`, `AdamW 62.0`, `RMSprop 49.8`) and closely mirrors out-of-the-box real-world LR sweeps (`ρ = +0.7966` GPT, `+0.6887` ResNet-18).
+  - **Full-space equal-budget (`budget=12`)** vs unbounded **`ZoomedSHAHPO` v2 (3-seed)** correlate at **`ρ = +0.9463` (`p = 2.92e-9`, `τ = +0.8170`)**, confirming budget invariance (`RMSprop` gains `+27.9` pts when unlocking tunable `momentum` + `alpha`).
+- **Scalability Cost–Accuracy Pareto Frontier (`tol × seeds`, 18 optimizers × 25 tasks)**:
+  - Fast screening (`seeds=1, tol=0.125`): **`1,357` probes** (`4.8×` fewer `step_evals` than 3-seed `tol=0.05`) achieves **`ρ = 0.9814`**, **`τ = 0.9085`**, **`1.00` Top-3 recall**, and `1.46`-pt MAE.
+  - Balanced (`seeds=2, tol=0.125`): **`2.4×` cheaper**, **`ρ = 0.9938`**, **`1.00` Top-3 & `1.00` Top-5 recall**.
+  - Live racing (`seed=0, tol=0.05`): `mode="best"` (`top_k=1`) prunes `12/18` dominated candidates saving **`19.1%` `step_evals`** (`18.0%` probes) with exact winner (`hb:SOAP`), `1.00` Top-3 recall, and `ρ = 0.9917`; `top_k=3` saves **`17.9%` `step_evals`** (`ρ = 0.9938`).
+- **Equal-budget 7-HPO comparison (`budget=12`, 6 tasks × 3 optimizers `AdamW`, `hb:SOAP`, `hb:Lion`)**:
+  - **`zoom_sha` v2** leads overall (`74.3` mean: `hb:SOAP 82.3`, `AdamW 80.0`, `hb:Lion 60.7`) > `cmaes` (`72.9`) > `hyperband` (`68.7`) ≈ `tpe` (`68.7`) > `sha` (`63.7`) > `sobol` (`60.4`) > `random` (`57.5`), beating single-bracket `sha` by **`+26.6` pts** on crossover-prone `hb:Lion` (`60.7` vs `34.1`).
 
 ### Stability & Adjacent Axes
 
@@ -257,11 +296,9 @@ All 12 optimizers were trained on TinyShakespeare (`1.12M` chars, 90/10 split, 6
   - `SGDM[clip:agc]` deterministically beats `SGDM[clip:none]` (`60.4` vs `54.2`, `+6.2`, `eval=[+2.1, +10.4]`, lifting `heavy_tail_noise` `[56, 62]` → `[75, 81]`); `SGD[clip:agc]` hits `60.4` vs `56.2` (`+4.2`); naive `norm1` slightly hurts `SGDM` (`-5.2`) and `SGD` (`-3.1`); `hb:Muon` is invariant (`65.6`).
   - Weight averaging vs `cosine` (`AdamW`, 4 tasks): every variant deterministically beats `ema:none` (`37.5`) — `AdamW@cosine` `64.1` (`+26.6`), `AdamW[ema:ema995]` `60.9` (`+23.4`, `correlated_noise` `[12, 19]` → `[62, 69]`), `AdamW[ema:swa]` `57.8` (`+20.3`), `AdamW[ema:ema99]` `50.0` (`+12.5`).
   - Tuned weight decay (4 tasks): `AdamW[wd:tuned]` `37.5` vs `32.8` (`+4.7`), `hb:Muon[wd:tuned]` `51.6` vs `46.9` (`+4.7`), `hb:SOAP[wd:tuned]` `60.9` vs `60.9` (`+0.0`); paired CIs overlap zero at 4 tasks.
-- **HPO at equal budget (`budget=12`, 6 tasks), state ECC & racing**:
-  - `AdamW`: `cmaes`/`zoom_sha` `65.6` > `hyperband` `64.6` > `tpe` `62.5` > `random` `59.4` > `sha` `58.3` > `sobol` `57.3`. `hb:SOAP`: `zoom_sha` `75.0` > `hyperband` `74.0` > `cmaes` `72.9` > `sha`/`tpe` `69.8` > `random` `66.7` > `sobol` `64.6`.
+- **Precision swamping & state ECC**:
   - `precision_swamping`: `AdamW[float64/float32/amp_bf16]` `100.0` vs `AdamW[bfloat16]` `71.9` (`+28.1`); `SGD[float32/amp_bf16]` `59.4` and `SGD[bf16_sr]` `46.9` (`+37.5`) vs `SGD[bfloat16]` `9.4`.
   - HeavyBall 4.0 state ECC (5 tasks): tuned `bf16+16` == `bf16+8` == `float32` (`76.9`) ≥ `bfloat16` (`74.4`); `TransferHPO` from `float32` matches `74.4` at 7.5–8× fewer `step_evals` with zero precision inversions.
-  - Racing (10 tasks): `full`, `rank`, and `best` yield identical orderings (`rank`: `-6.7%` probes; `best`: `-20.1%` probes).
 
 ## License
 

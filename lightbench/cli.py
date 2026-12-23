@@ -142,6 +142,11 @@ def run(
     step_scale: float = typer.Option(1.0, "--steps-scale", help="Multiply each task's default steps."),
     weight_decay: float = typer.Option(0.0, "--weight-decay", help="Weight decay passed to optimizers."),
     tune_wd: bool = typer.Option(False, "--tune-wd", help="Include weight_decay in optimizer HPO search space."),
+    lr_only: bool = typer.Option(
+        False,
+        "--lr-only",
+        help="Tune only learning rate (keeping each optimizer's default betas/preconditioner params).",
+    ),
     confirm_stochastic: bool = typer.Option(
         True,
         "--confirm-stochastic/--no-confirm-stochastic",
@@ -190,6 +195,7 @@ def run(
         step_scale=step_scale,
         weight_decay=weight_decay,
         tune_weight_decay=tune_wd,
+        lr_only=lr_only,
         confirm_stochastic=confirm_stochastic,
         max_trial_seconds=max_trial_seconds,
         workers=workers,
@@ -279,3 +285,30 @@ def report(
     typer.echo(res.format_table(ratings, markdown=markdown))
     if matrix:
         typer.echo("\n" + res.format_matrix(markdown=markdown))
+
+
+@app.command()
+def audit(
+    files: list[Path] = typer.Argument(..., help="One or more LightBench 2.0/2.1 JSONL files."),
+    candidate: list[str] = typer.Option([], "--candidate", help="Filter to candidate label(s)."),
+    opt: list[str] = typer.Option([], "--opt", help="Filter to optimizer name(s)."),
+    precision: list[str] = typer.Option([], "--precision", help="Filter to precision preset(s)."),
+    dtype: list[str] = typer.Option([], "--dtype", help="Alias for --precision."),
+    family: list[str] = typer.Option([], "--family", help="Filter to family/families."),
+    tag: list[str] = typer.Option([], "--tag", help="Require tag(s)."),
+    redundancy_threshold: float = typer.Option(
+        0.90, "--redundancy-threshold", help="Absolute Spearman |rho| threshold for flagging redundant task pairs."
+    ),
+    markdown: bool = typer.Option(False, "--markdown", help="Format audit table as Markdown."),
+) -> None:
+    """Audit benchmark reliability (ICC, SNR), saturation, redundancy, and effective rank."""
+    eff_prec = precision or dtype or None
+    res = BenchmarkResult.load(*files).filter(
+        candidates=candidate or None,
+        optimizers=opt or None,
+        precisions=eff_prec,
+        families=family or None,
+        tags=tag or None,
+    )
+    report_obj = res.audit(redundancy_threshold=redundancy_threshold)
+    typer.echo(report_obj.format_report(markdown=markdown))

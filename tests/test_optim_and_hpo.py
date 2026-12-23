@@ -434,3 +434,55 @@ def test_confirm_stochastic_and_max_trial_seconds() -> None:
         max_trial_seconds=0.001,
     )
     assert rec_cap.step_evals >= 0
+
+
+def test_lr_only_preserves_native_defaults_and_sgdm_momentum() -> None:
+    adam_lr = resolve_optimizer("AdamW", lr_only=True)
+    assert [d.name for d in adam_lr.space] == ["lr"]
+    kw = adam_lr.to_group_kwargs({"lr": 1e-3})
+    assert kw["lr"] == pytest.approx(1e-3)
+    # Must NOT overwrite AdamW's native betas=(0.9, 0.999) when 1mbeta1/1mbeta2 are absent.
+    assert "betas" not in kw
+
+    sgdm_lr = resolve_optimizer("SGDM", lr_only=True)
+    assert [d.name for d in sgdm_lr.space] == ["lr"]
+    assert sgdm_lr.to_group_kwargs({"lr": 0.1})["momentum"] == pytest.approx(0.9)
+
+    adam_lr_wd = resolve_optimizer("AdamW", lr_only=True, tune_weight_decay=True)
+    assert [d.name for d in adam_lr_wd.space] == ["lr", "weight_decay"]
+
+    # Coercing an existing full-space OptimizerSpec down to lr_only works cleanly.
+    trimmed = resolve_optimizer(resolve_optimizer("AdamW"), lr_only=True)
+    assert [d.name for d in trimmed.space] == ["lr"]
+
+    pytest.importorskip("heavyball")
+    soap_lr = resolve_optimizer("hb:SOAP", lr_only=True)
+    assert [d.name for d in soap_lr.space] == ["lr"]
+    assert "betas" not in soap_lr.to_group_kwargs({"lr": 1e-2})
+
+
+def test_zoom_sha_v2_crossover_rescue_rosenbrock_and_lion() -> None:
+    # Exact regression tests for the early-rung SHA crossover bug fixed by 2-bracket ZoomedSHAHPO.
+    tpl_ros = get_template("rosenbrock", 0.5, "cpu", torch.float32, seed=1)
+    assert tpl_ros.task.meta.stagnation_pruning is False
+    rec_ros = evaluate_probe(
+        resolve_optimizer("AdamW"),
+        tpl_ros,
+        steps=tpl_ros.task.meta.default_steps,
+        hpo=ZoomedSHAHPO(),
+        check_every=32,
+        seed=1,
+    )
+    assert rec_ros.solved is True, f"ZoomedSHAHPO v2 failed Rosenbrock crossover rescue: best={rec_ros.best_metric}"
+
+    pytest.importorskip("heavyball")
+    tpl_ill = get_template("ill_conditioned", 0.5, "cpu", torch.float32, seed=0)
+    rec_lion = evaluate_probe(
+        resolve_optimizer("hb:Lion"),
+        tpl_ill,
+        steps=tpl_ill.task.meta.default_steps,
+        hpo=ZoomedSHAHPO(),
+        check_every=32,
+        seed=0,
+    )
+    assert rec_lion.solved is True, f"ZoomedSHAHPO v2 failed Lion crossover rescue: best={rec_lion.best_metric}"
