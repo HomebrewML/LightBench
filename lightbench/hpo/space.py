@@ -8,11 +8,19 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 from optuna.distributions import BaseDistribution, FloatDistribution, IntDistribution
 
-VALID_ROLES = ("lr", "1mbeta1", "1mbeta2", "weight_decay", "generic")
+VALID_ROLES = ("lr", "1mbeta1", "1mbeta2", "weight_decay", "schedule", "clip", "generic")
+
+
+def _extract_group_prefix(low: str, suffixes: tuple[str, ...]) -> str | None:
+    for suf in suffixes:
+        if low.endswith(suf):
+            prefix = low[: -len(suf)].rstrip("_")
+            return prefix or None
+    return None
 
 
 def infer_role_and_group(name: str) -> tuple[str, str | None]:
-    """Infer hyperparameter semantic role and LR group name from parameter name."""
+    """Infer hyperparameter semantic role and group name from parameter name."""
     low = name.lower()
     if low == "lr" or low == "learning_rate":
         return "lr", "all"
@@ -26,11 +34,33 @@ def infer_role_and_group(name: str) -> tuple[str, str | None]:
         group = name[: -len("_learning_rate")]
         return "lr", group or "all"
     if low in ("1mbeta1", "one_minus_beta1", "1m_beta1", "1m_muon_mom", "1m_momentum", "1mmomentum"):
+        if "muon" in low:
+            return "1mbeta1", "muon"
         return "1mbeta1", None
+    if low.endswith(("_1mbeta1", "_1m_beta1", "_one_minus_beta1", "_1m_mom", "_1mmom", "_1m_momentum", "_1mmomentum")):
+        grp = _extract_group_prefix(
+            low,
+            ("_1mbeta1", "_1m_beta1", "_one_minus_beta1", "_1m_mom", "_1mmom", "_1m_momentum", "_1mmomentum"),
+        )
+        return "1mbeta1", grp
     if low in ("1mbeta2", "one_minus_beta2", "1m_beta2", "1mshampoo_beta", "1m_shampoo_beta"):
         return "1mbeta2", None
-    if low in ("weight_decay", "wd") or low.endswith("_wd") or low.endswith("_weight_decay"):
+    if low.endswith(("_1mbeta2", "_1m_beta2", "_one_minus_beta2", "_1mshampoo_beta", "_1m_shampoo_beta")):
+        grp = _extract_group_prefix(
+            low,
+            ("_1mbeta2", "_1m_beta2", "_one_minus_beta2", "_1mshampoo_beta", "_1m_shampoo_beta"),
+        )
+        return "1mbeta2", grp
+    if low in ("weight_decay", "wd"):
         return "weight_decay", None
+    if low.endswith(("_wd", "_weight_decay")):
+        grp = _extract_group_prefix(low, ("_weight_decay", "_wd"))
+        return "weight_decay", grp
+    if any(tok in low for tok in ("warmup", "cooldown", "schedule")):
+        return "schedule", None
+    if any(tok in low for tok in ("clip", "eps")) and not low.startswith("step"):
+        grp = _extract_group_prefix(low, ("_grad_clip", "_clip", "_eps"))
+        return "clip", grp
     return "generic", None
 
 
@@ -132,6 +162,40 @@ class SearchSpace:
             if p.role == "lr":
                 out.append((idx, p.group or "all"))
         return out
+
+    def group_param_indices(self, group_name: str, max_dims: int = 4) -> list[int]:
+        """Return dimension indices associated with group_name, with the group's lr dim first."""
+        target = group_name.lower()
+        lr_dims: list[int] = []
+        exact_other: list[int] = []
+        fuzzy_other: list[int] = []
+        for idx, p in enumerate(self.params):
+            pg = (p.group or "").lower()
+            pname = p.name.lower()
+            if p.role == "lr":
+                if pg == target or (target != "all" and pg and (pg in target or target in pg)):
+                    lr_dims.append(idx)
+                continue
+            if pg and pg == target:
+                exact_other.append(idx)
+            elif pg and target != "all" and (pg in target or target in pg):
+                fuzzy_other.append(idx)
+            elif not pg and target == "all" and p.role in ("1mbeta1", "1mbeta2", "weight_decay", "clip"):
+                fuzzy_other.append(idx)
+            elif (
+                not pg
+                and target != "all"
+                and target in pname
+                and p.role in ("1mbeta1", "1mbeta2", "weight_decay", "clip")
+            ):
+                fuzzy_other.append(idx)
+        ordered: list[int] = []
+        for idx in lr_dims + exact_other + fuzzy_other:
+            if idx not in ordered:
+                ordered.append(idx)
+            if len(ordered) >= max(1, int(max_dims)):
+                break
+        return ordered
 
     def to_unit(self, params_dict: Mapping[str, Any]) -> np.ndarray:
         """Convert a single raw parameter dict to a [0, 1]^D float64 vector."""

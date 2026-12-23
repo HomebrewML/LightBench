@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Sequence
 
 import numpy as np
 import torch
@@ -99,7 +99,11 @@ def _log_h_and_deriv_scalar(z: float) -> tuple[float, float, float]:
     if z > -20.0:
         log_Phi = float(log_ndtr(z))
         ratio_log = min(math.log(-z) + log_Phi - log_phi, -1e-15)
-        log1m = math.log(max(-math.expm1(ratio_log), 1e-300)) if ratio_log > -0.6931471805599453 else math.log1p(-math.exp(ratio_log))
+        log1m = (
+            math.log(max(-math.expm1(ratio_log), 1e-300))
+            if ratio_log > -0.6931471805599453
+            else math.log1p(-math.exp(ratio_log))
+        )
         lh = log_phi + log1m
         return lh, math.exp(min(log_Phi - lh, 40.0)), math.exp(min(log_phi - lh, 40.0))
     inv_z2 = 1.0 / (z * z)
@@ -218,20 +222,62 @@ def generate_raasp_candidates(
     n_cands: int,
     seed: int,
     prob_perturb: float | None = None,
+    *,
+    multiscale: bool = False,
+    group_dims: Sequence[Sequence[int]] | None = None,
 ) -> np.ndarray:
-    """Random Axis-Aligned Subspace Perturbations (Papenmeier et al., ICML 2025 / TuRBO)."""
+    """Random Axis-Aligned Subspace Perturbations (Papenmeier et al., ICML 2025 / TuRBO).
+
+    When multiscale=True, mixes 35% 1-2 group-block perturbations, 35% sparse RAASP
+    (p = min(0.35, max(2/d, 0.2))), and 30% full TR Sobol.
+    """
     d = len(center)
     if n_cands <= 0:
         return np.zeros((0, d), dtype=np.float64)
-    p = min(20.0 / float(max(d, 1)), 1.0) if prob_perturb is None else float(prob_perturb)
     rng = np.random.default_rng(seed)
     pert = SobolEngine(d, scramble=True, seed=seed).draw(n_cands).numpy().astype(np.float64)
     pert = lb + (ub - lb) * pert
-    mask = rng.random((n_cands, d)) < p
-    none_active = ~np.any(mask, axis=1)
-    if np.any(none_active):
-        mask[none_active, rng.integers(0, d, size=int(np.sum(none_active)))] = True
     out = np.tile(center.reshape(1, -1), (n_cands, 1))
+
+    if not multiscale:
+        p = min(20.0 / float(max(d, 1)), 1.0) if prob_perturb is None else float(prob_perturb)
+        mask = rng.random((n_cands, d)) < p
+        none_active = ~np.any(mask, axis=1)
+        if np.any(none_active):
+            mask[none_active, rng.integers(0, d, size=int(np.sum(none_active)))] = True
+        out[mask] = pert[mask]
+        return np.clip(out, 0.0, 1.0)
+
+    n_blk = int(round(0.35 * n_cands))
+    n_spr = int(round(0.35 * n_cands))
+    n_ful = max(0, n_cands - n_blk - n_spr)
+    valid_groups = [
+        [int(i) for i in g if 0 <= int(i) < d] for g in (group_dims or ()) if any(0 <= int(i) < d for i in g)
+    ]
+    mask = np.zeros((n_cands, d), dtype=bool)
+    # 35% 1-2 group-block perturbations (or 1-2 random dims when <2 groups)
+    for row in range(n_blk):
+        if len(valid_groups) >= 2:
+            k_g = 1 if rng.random() < 0.6 else 2
+            pick_gs = rng.choice(len(valid_groups), size=k_g, replace=False)
+            for gi in pick_gs:
+                for di in valid_groups[int(gi)]:
+                    mask[row, di] = True
+        else:
+            k_d = min(d, 1 if rng.random() < 0.5 else 2)
+            mask[row, rng.choice(d, size=k_d, replace=False)] = True
+    # 35% sparse RAASP (fixes v4's p = min(20/d, 1.0) == 1.0 for d <= 20)
+    if n_spr > 0:
+        p_sp = min(0.35, max(2.0 / float(max(d, 1)), 0.2)) if prob_perturb is None else float(prob_perturb)
+        sp_mask = rng.random((n_spr, d)) < p_sp
+        none_sp = ~np.any(sp_mask, axis=1)
+        if np.any(none_sp):
+            sp_mask[none_sp, rng.integers(0, d, size=int(np.sum(none_sp)))] = True
+        mask[n_blk : n_blk + n_spr] = sp_mask
+    # 30% full TR Sobol
+    if n_ful > 0:
+        mask[n_blk + n_spr :] = True
+
     out[mask] = pert[mask]
     return np.clip(out, 0.0, 1.0)
 
@@ -253,6 +299,8 @@ def optimize_acquisition(
     lengthscales: np.ndarray | None,
     tr_state: TrustRegionState | None,
     use_raasp: bool = True,
+    multiscale_raasp: bool = False,
+    group_dims: Sequence[Sequence[int]] | None = None,
     use_lbfgs: bool = True,
     n_global: int = 1024,
     n_local: int = 1024,
@@ -283,8 +331,20 @@ def optimize_acquisition(
             local_ub = np.clip(center + 0.3, 0.0, 1.0)
 
         if use_raasp:
-            parts.append(generate_raasp_candidates(center, local_lb, local_ub, n_local // 2, seed + 17))
-            c_box = SobolEngine(dim, scramble=True, seed=seed + 31).draw(max(n_local // 4, 16)).numpy().astype(np.float64)
+            parts.append(
+                generate_raasp_candidates(
+                    center,
+                    local_lb,
+                    local_ub,
+                    n_local // 2,
+                    seed + 17,
+                    multiscale=multiscale_raasp,
+                    group_dims=group_dims,
+                )
+            )
+            c_box = (
+                SobolEngine(dim, scramble=True, seed=seed + 31).draw(max(n_local // 4, 16)).numpy().astype(np.float64)
+            )
             parts.append(local_lb + (local_ub - local_lb) * c_box)
         else:
             c_box = SobolEngine(dim, scramble=True, seed=seed + 17).draw(n_local).numpy().astype(np.float64)
@@ -330,6 +390,7 @@ def optimize_acquisition(
         global_bounds = [(0.0, 1.0)] * dim
 
         if acq_val_and_grad_np is not None:
+
             def _obj_and_grad(x_np: np.ndarray) -> tuple[float, np.ndarray]:
                 xc = np.clip(x_np, 0.0, 1.0)
                 val, grad = acq_val_and_grad_np(xc)
@@ -338,6 +399,7 @@ def optimize_acquisition(
                 return -float(val), -np.asarray(grad, dtype=np.float64)
         else:
             assert acq_fn is not None
+
             def _obj_and_grad(x_np: np.ndarray) -> tuple[float, np.ndarray]:
                 xt = torch.tensor(np.clip(x_np, 0.0, 1.0), dtype=torch.float64, requires_grad=True)
                 val = acq_fn(xt.unsqueeze(0)).squeeze()
