@@ -44,6 +44,7 @@ class RunConfig:
     step_scale: float = 1.0
     weight_decay: float = 0.0
     tune_weight_decay: bool = False
+    lr_only: bool = False
     confirm_stochastic: bool = True
     max_trial_seconds: float | None = None
     workers: int = 1
@@ -65,6 +66,7 @@ def grid(
     emas: Sequence[str | EMASpec] = ("none",),
     weight_decay: float = 0.0,
     tune_weight_decay: bool = False,
+    lr_only: bool = False,
     hpo_cfg: HPOConfig | None = None,
     budget: float | None = None,
     extra_axes: dict[str, str] | None = None,
@@ -123,6 +125,7 @@ def grid(
             weight_decay=weight_decay,
             storage=stor,
             tune_weight_decay=tune_weight_decay,
+            lr_only=lr_only,
         )
         name = _format_name(
             opt_spec.name,
@@ -395,6 +398,7 @@ def _coerce_candidates(
         emas=eff_emas,
         weight_decay=cfg.weight_decay,
         tune_weight_decay=cfg.tune_weight_decay,
+        lr_only=cfg.lr_only,
         hpo_cfg=cfg.hpo,
     )
 

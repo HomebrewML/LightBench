@@ -774,8 +774,40 @@ class HPO(ABC):
         """Search ``space`` using ``evaluator`` until solved or budget exhausted."""
 
 
+def _sample_lr_backoff(
+    anchor: dict[str, float],
+    space: tuple[SpaceDim, ...],
+    factors: Sequence[float] = (0.5, 0.25, 2.0),
+) -> list[dict[str, float]]:
+    """Build step-size backoff/step-up variants around ``anchor`` to catch SHA crossover."""
+    lr_dim = next((d for d in space if d.name == "lr"), None)
+    if lr_dim is None:
+        return []
+    base = {d.name: anchor.get(d.name, d.decode(0.5)) for d in space}
+    base_lr = base["lr"]
+    out: list[dict[str, float]] = []
+    seen_lrs = {round(base_lr, 12)}
+    for mult in factors:
+        cand_lr = min(lr_dim.high, max(lr_dim.low, base_lr * float(mult)))
+        key = round(cand_lr, 12)
+        if key in seen_lrs:
+            continue
+        seen_lrs.add(key)
+        cand = dict(base)
+        cand["lr"] = cand_lr
+        out.append(cand)
+    return out
+
+
 class ZoomedSHAHPO(HPO):
-    """Phased warm-start + Sobol SHA + local zoom SHA (dimension-fair default)."""
+    """Two-bracket crossover-safe Hyperband + local zoom SHA (dimension-fair default).
+
+    Phase 0 screens warm starts conservatively ``(1/4, 1.0)``; Phase 1 screens a broad
+    scrambled Sobol batch aggressively ``(1/16, 1/4, 1/2, 1.0)``; Phase 2 runs only if
+    still unsolved at conservative ``(1/2, 1.0)`` combining LR backoff, local zoom, and a
+    fresh Sobol safety net so late-blooming trajectories (e.g. Rosenbrock valleys or
+    lower-LR constant-step optima) are not prematurely killed by early rungs.
+    """
 
     def __init__(
         self,
@@ -803,31 +835,58 @@ class ZoomedSHAHPO(HPO):
         seed: int = 0,
     ) -> None:
         dim = max(1, len(space))
-        fracs = (1 / 16, 1 / 4, 1 / 2, 1.0)
+        warm_fracs = (1 / 4, 1.0)
+        explore_fracs = (1 / 16, 1 / 4, 1 / 2, 1.0)
+        cons_fracs = (1 / 2, 1.0)
+
         if self.budget is not None:
-            cost_f = _expected_sha_cost_factor(fracs, keep_min=2, n_ref=16)
-            total_cfgs = max(4, round(self.budget / cost_f))
-            warm_n = min(self.warm_configs, max(0, total_cfgs // 5)) if warm_starts else 0
-            rem = max(2, total_cfgs - warm_n)
-            zoom_n = max(2, round(rem * 0.30)) if rem >= 6 else 0
-            explore_n = max(2, rem - zoom_n)
+            c_warm = _expected_sha_cost_factor(warm_fracs, keep_min=2, n_ref=6)
+            c_exp = _expected_sha_cost_factor(explore_fracs, keep_min=2, n_ref=16)
+            c_cons = _expected_sha_cost_factor(cons_fracs, keep_min=2, n_ref=8)
+            warm_n = (
+                min(self.warm_configs, max(2, round(min(self.budget * 0.25, self.warm_configs * c_warm) / c_warm)))
+                if (warm_starts and self.budget >= 3.0 and self.warm_configs > 0)
+                else 0
+            )
+            rem_b = max(1.0, self.budget - warm_n * c_warm)
+            cons_b = rem_b * 0.45 if (rem_b >= 3.0 and self.zoom_configs != 0) else 0.0
+            exp_b = rem_b - cons_b
+            explore_n = max(4, round(exp_b / c_exp))
+            phase2_n = max(4, round(cons_b / c_cons)) if cons_b > 0 else 0
         else:
-            explore_n = self.explore_configs if self.explore_configs is not None else min(32, 12 + 4 * dim)
-            zoom_n = self.zoom_configs if self.zoom_configs is not None else min(12, 4 + 2 * dim)
             warm_n = self.warm_configs if warm_starts else 0
+            explore_n = self.explore_configs if self.explore_configs is not None else min(32, 12 + 4 * dim)
+            phase2_n = max(0, int(self.zoom_configs)) if self.zoom_configs is not None else min(18, 6 + 3 * dim)
 
         anchors: list[TrialResult] = []
         if warm_n > 0:
-            res = evaluator.run_halving(_sample_warm(warm_starts, warm_n, space, seed + 101), rung_fracs=fracs)
+            res = evaluator.run_halving(_sample_warm(warm_starts, warm_n, space, seed + 101), rung_fracs=warm_fracs)
             anchors.extend(res[:4])
         if not evaluator.solved and explore_n > 0:
-            res = evaluator.run_halving(_sample_sobol(explore_n, space, seed + 202), rung_fracs=fracs)
-            anchors.extend(res[:4])
-        if not evaluator.solved and zoom_n > 0 and anchors and evaluator.best_progress >= self.min_zoom_progress:
-            anchors.sort(key=lambda r: (not r.solved, r.best_metric))
-            top_cfgs = [r.config for r in anchors if math.isfinite(r.best_metric)][:2]
-            if top_cfgs:
-                evaluator.run_halving(_sample_zoom(top_cfgs, zoom_n, space, seed + 303), rung_fracs=fracs)
+            if evaluator.remaining_step_evals is None or evaluator.remaining_step_evals > 0:
+                res = evaluator.run_halving(_sample_sobol(explore_n, space, seed + 202), rung_fracs=explore_fracs)
+                anchors.extend(res[:4])
+        if not evaluator.solved and phase2_n > 0:
+            if evaluator.remaining_step_evals is None or evaluator.remaining_step_evals > 0:
+                anchors.sort(key=lambda r: (not r.solved, r.best_metric))
+                top_cfgs = [r.config for r in anchors if math.isfinite(r.best_metric)][:2]
+
+                p2_cfgs: list[dict[str, float]] = []
+                if top_cfgs:
+                    max_backoff = min(3, max(1, phase2_n // 3))
+                    p2_cfgs.extend(_sample_lr_backoff(top_cfgs[0], space)[:max_backoff])
+
+                rem_p2 = max(0, phase2_n - len(p2_cfgs))
+                safety_n = max(1, math.ceil(rem_p2 * 0.5)) if rem_p2 > 0 else 0
+                local_n = max(0, rem_p2 - safety_n)
+                if top_cfgs and local_n > 0 and evaluator.best_progress >= self.min_zoom_progress:
+                    p2_cfgs.extend(_sample_zoom(top_cfgs, local_n, space, seed + 303, radius=0.18))
+                else:
+                    safety_n += local_n
+                if safety_n > 0:
+                    p2_cfgs.extend(_sample_sobol(safety_n, space, seed + 409))
+                if p2_cfgs:
+                    evaluator.run_halving(p2_cfgs[:phase2_n], rung_fracs=cons_fracs)
 
 
 class SuccessiveHalvingHPO(HPO):

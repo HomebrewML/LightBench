@@ -83,6 +83,7 @@ def _infer_space(
     fixed_kwargs: dict[str, Any],
     *,
     tune_weight_decay: bool = False,
+    lr_only: bool = False,
 ) -> tuple[SpaceDim, ...]:
     dims: list[SpaceDim] = []
     if "lr" in param_names and "lr" not in fixed_kwargs:
@@ -90,6 +91,13 @@ def _infer_space(
             dims.append(SpaceDim("lr", 1e-3, 1e1, log=True))
         else:
             dims.append(SpaceDim("lr", 1e-5, 1e2, log=True))
+
+    if lr_only:
+        if tune_weight_decay and "weight_decay" in param_names and "weight_decay" not in fixed_kwargs:
+            dims.append(SpaceDim("weight_decay", 1e-5, 1e-1, log=True))
+        if not dims:
+            dims.append(SpaceDim("lr", 1e-5, 1e2, log=True))
+        return tuple(dims)
 
     if "betas" in param_names and "betas" not in fixed_kwargs:
         dims.append(SpaceDim("1mbeta1", 1e-3, 1.0, log=True))
@@ -230,9 +238,13 @@ class OptimizerSpec:
             kw["lr"] = float(raw["lr"])
 
         if "betas" in self.param_names and "betas" not in kw:
-            b1 = _clamp_beta(1.0 - float(raw.get("1mbeta1", 0.1)))
-            b2 = _clamp_beta(1.0 - float(raw.get("1mbeta2", 0.01)))
-            kw["betas"] = (b1, b2)
+            if "1mbeta1" in raw or "1mbeta2" in raw:
+                def_betas = self.defaults.get("betas")
+                def_b1 = float(def_betas[0]) if isinstance(def_betas, (tuple, list)) and len(def_betas) >= 2 else 0.9
+                def_b2 = float(def_betas[1]) if isinstance(def_betas, (tuple, list)) and len(def_betas) >= 2 else 0.99
+                b1 = _clamp_beta(1.0 - float(raw["1mbeta1"])) if "1mbeta1" in raw else _clamp_beta(def_b1)
+                b2 = _clamp_beta(1.0 - float(raw["1mbeta2"])) if "1mbeta2" in raw else _clamp_beta(def_b2)
+                kw["betas"] = (b1, b2)
         else:
             if "1mbeta1" in raw:
                 b1 = _clamp_beta(1.0 - float(raw["1mbeta1"]))
@@ -335,6 +347,7 @@ def _spec_from_factory(
     supports_multi_group: bool | None = None,
     storage: str | None = None,
     tune_weight_decay: bool = False,
+    lr_only: bool = False,
 ) -> OptimizerSpec:
     param_names, defaults, has_var_kw = _signature_info(factory)
     fixed = dict(fixed_kwargs or {})
@@ -366,7 +379,7 @@ def _spec_from_factory(
     inferred_space = (
         space
         if space is not None
-        else _infer_space(name, param_names, defaults, fixed, tune_weight_decay=tune_weight_decay)
+        else _infer_space(name, param_names, defaults, fixed, tune_weight_decay=tune_weight_decay, lr_only=lr_only)
     )
     closure = _detect_closure(factory, name, defaults) if needs_closure is None else needs_closure
     multi_group = ((not closure) and (not is_slab)) if supports_multi_group is None else supports_multi_group
@@ -395,6 +408,7 @@ def resolve_optimizer(
     space: tuple[SpaceDim, ...] | None = None,
     fixed_kwargs: dict[str, Any] | None = None,
     tune_weight_decay: bool = False,
+    lr_only: bool = False,
 ) -> OptimizerSpec:
     """Resolve a name, class, callable, or ``OptimizerSpec`` into a normalized spec."""
     norm_storage = normalize_storage(storage)
@@ -411,12 +425,15 @@ def resolve_optimizer(
             and "weight_decay" not in extra_fixed
             and not any(d.name == "weight_decay" for d in opt.space)
         )
-        if norm_storage == opt.storage and not extra_fixed and space is None and not needs_wd_dim:
+        needs_lr_trim = lr_only and space is None and any(d.name not in ("lr", "weight_decay") for d in opt.space)
+        if norm_storage == opt.storage and not extra_fixed and space is None and not needs_wd_dim and not needs_lr_trim:
             return opt
         merged_fixed = dict(opt.fixed_kwargs)
         merged_fixed.update(extra_fixed)
+        if lr_only and opt.name.lower() in ("sgdm", "momentum"):
+            merged_fixed.setdefault("momentum", 0.9)
         eff_space = space
-        if eff_space is None and opt.explicit_space:
+        if eff_space is None and opt.explicit_space and not lr_only:
             eff_space = (*opt.space, SpaceDim("weight_decay", 1e-5, 1e-1, log=True)) if needs_wd_dim else opt.space
         return _spec_from_factory(
             opt.name,
@@ -427,6 +444,7 @@ def resolve_optimizer(
             supports_multi_group=opt.supports_multi_group,
             storage=norm_storage if storage is not None else opt.storage,
             tune_weight_decay=tune_weight_decay,
+            lr_only=lr_only,
         )
 
     if callable(opt):
@@ -438,6 +456,7 @@ def resolve_optimizer(
             space=space,
             storage=norm_storage,
             tune_weight_decay=tune_weight_decay,
+            lr_only=lr_only,
         )
 
     if not isinstance(opt, str):
@@ -461,6 +480,7 @@ def resolve_optimizer(
                 space=space,
                 storage=norm_storage,
                 tune_weight_decay=tune_weight_decay,
+                lr_only=lr_only,
             )
         if mlow in ("hb", "heavyball"):
             factory = _find_heavyball_optim(attr_name)
@@ -473,6 +493,7 @@ def resolve_optimizer(
                 space=space,
                 storage=norm_storage,
                 tune_weight_decay=tune_weight_decay,
+                lr_only=lr_only,
             )
         mod = importlib.import_module(mod_name)
         factory = getattr(mod, attr_name)
@@ -483,6 +504,7 @@ def resolve_optimizer(
             space=space,
             storage=norm_storage,
             tune_weight_decay=tune_weight_decay,
+            lr_only=lr_only,
         )
 
     # Prefix modifiers (e.g. cautious-AdamW, mars-AdamW)
@@ -508,6 +530,7 @@ def resolve_optimizer(
                     space=space,
                     storage=norm_storage,
                     tune_weight_decay=tune_weight_decay,
+                    lr_only=lr_only,
                 )
             extra_fixed["caution"] = True
         elif modifiers == {"mars"}:
@@ -520,6 +543,7 @@ def resolve_optimizer(
                     space=space,
                     storage=norm_storage,
                     tune_weight_decay=tune_weight_decay,
+                    lr_only=lr_only,
                 )
             extra_fixed["mars"] = True
         else:
@@ -544,21 +568,28 @@ def resolve_optimizer(
                 space=space if space is not None else (SpaceDim("lr", 1e-5, 1e2, log=True), *wd_dim),
                 storage=norm_storage,
                 tune_weight_decay=tune_weight_decay,
+                lr_only=lr_only,
             )
         if low in ("sgdm", "momentum"):
-            return _spec_from_factory(
-                label,
-                torch.optim.SGD,
-                fixed_kwargs=extra_fixed,
-                space=space
-                if space is not None
+            if lr_only:
+                extra_fixed.setdefault("momentum", 0.9)
+            default_sgdm_space = (
+                (SpaceDim("lr", 1e-5, 1e2, log=True), *wd_dim)
+                if lr_only
                 else (
                     SpaceDim("lr", 1e-5, 1e2, log=True),
                     SpaceDim("1mbeta1", 1e-3, 1.0, log=True),
                     *wd_dim,
-                ),
+                )
+            )
+            return _spec_from_factory(
+                label,
+                torch.optim.SGD,
+                fixed_kwargs=extra_fixed,
+                space=space if space is not None else default_sgdm_space,
                 storage=norm_storage,
                 tune_weight_decay=tune_weight_decay,
+                lr_only=lr_only,
             )
 
     # Prefer HeavyBall when storage != float32, modifier prefixes are used, or for bare "Muon"
@@ -574,6 +605,7 @@ def resolve_optimizer(
                 space=space,
                 storage=norm_storage,
                 tune_weight_decay=tune_weight_decay,
+                lr_only=lr_only,
             )
         torch_cls = _find_torch_optim(raw_name)
         if torch_cls is not None:
@@ -584,6 +616,7 @@ def resolve_optimizer(
                 space=space,
                 storage=norm_storage,
                 tune_weight_decay=tune_weight_decay,
+                lr_only=lr_only,
             )
     else:
         torch_cls = _find_torch_optim(raw_name)
@@ -595,6 +628,7 @@ def resolve_optimizer(
                 space=space,
                 storage=norm_storage,
                 tune_weight_decay=tune_weight_decay,
+                lr_only=lr_only,
             )
         hb_cls = _find_heavyball_optim(raw_name)
         if hb_cls is not None:
@@ -605,6 +639,7 @@ def resolve_optimizer(
                 space=space,
                 storage=norm_storage,
                 tune_weight_decay=tune_weight_decay,
+                lr_only=lr_only,
             )
 
     # Check if dtype alias accidentally passed as optimizer? No, raise helpful error.

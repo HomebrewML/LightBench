@@ -20,6 +20,7 @@ class Rosenbrock(Task):
         tags=frozenset({"non_convex", "deterministic", "vector", "valley"}),
         default_steps=1536,
         cost_hint=0.7,
+        stagnation_pruning=False,
     )
 
     @classmethod
