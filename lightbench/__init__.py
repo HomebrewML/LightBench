@@ -1,65 +1,126 @@
-"""LightBench benchmark suite."""
+"""LightBench 2.0: minimal, general capability benchmark for optimizers and adjacent axes."""
 
-from collections.abc import Sequence
-from importlib import import_module
-from pathlib import Path
+import os
 
-import torch
+# HeavyBall 4.0 invokes torch.compile/inductor on tiny models unless disabled; eager is far faster here.
+os.environ.setdefault("TORCHDYNAMO_DISABLE", "1")
 
-__all__ = ["available", "load", "resolve_dtype"]
+from lightbench.hpo import (  # noqa: E402
+    HPO,
+    FixedHPO,
+    HPOConfig,
+    HyperbandHPO,
+    OptunaHPO,
+    RandomHPO,
+    SobolHPO,
+    SuccessiveHalvingHPO,
+    TransferHPO,
+    TrialEvaluator,
+    TrialResult,
+    ZoomedSHAHPO,
+    evaluate_probe,
+    resolve_hpo,
+)
+from lightbench.modifiers import (  # noqa: E402
+    ClipSpec,
+    EMASpec,
+    available_clips,
+    available_emas,
+    resolve_clip,
+    resolve_ema,
+)
+from lightbench.optim import OptimizerSpec, normalize_storage, resolve_optimizer, storage_kwargs  # noqa: E402
+from lightbench.precision import (  # noqa: E402
+    PrecisionSpec,
+    available_precisions,
+    float_stochastic_round,
+    fp8_quantize,
+    resolve_precision,
+    uniform_quantize,
+)
+from lightbench.runner import RunConfig, grid, run  # noqa: E402
+from lightbench.schedule import ScheduleSpec, available_schedules, resolve_schedule  # noqa: E402
+from lightbench.scoring import BenchmarkResult, cell_bracket  # noqa: E402
+from lightbench.task import (  # noqa: E402
+    BatchedTemplate,
+    Task,
+    TaskState,
+    TaskSuite,
+    available,
+    get_task,
+    register,
+    suite,
+)
+from lightbench.types import (  # noqa: E402
+    ALL_DTYPES,
+    Candidate,
+    CellKey,
+    CellSummary,
+    PairwiseComparison,
+    ProbeRecord,
+    Rating,
+    SpaceDim,
+    TaskMeta,
+    dtype_name,
+    resolve_dtype,
+)
 
-
-def load(name: str):
-    """Import a LightBench module by its benchmark name."""
-    return import_module(f".{name}", __name__)
-
-
-_EXCLUDED = {
-    "__init__",
-    "__main__",
-    "utils",
-    "run_all_benchmarks",
-    "cli",
-    "format_results",
-    "merge_logs",
-    "generate_animations",
-    "create_hiker_analogy_diagram",
-    "loss_contour",
-    "relu_boundaries",
-}
-
-
-def available():
-    """Return all benchmark module names bundled with LightBench."""
-    pkg_dir = Path(__file__).resolve().parent
-    return sorted(p.stem for p in pkg_dir.glob("*.py") if p.stem not in _EXCLUDED)
-
-
-def resolve_dtype(value):
-    """Normalize a dtype specification to a ``torch.dtype`` or ``None``.
-
-    Accepts string names (``"float32"``), ``torch.dtype`` objects, or
-    single-element sequences of either.  ``None`` and empty sequences
-    return ``None``.
-    """
-    if value is None:
-        return None
-
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-        value = list(value)
-        if not value:
-            return None
-        if len(value) > 1:
-            raise ValueError(f"Expected a single dtype, received {len(value)} values.")
-        value = value[0]
-
-    if isinstance(value, torch.dtype):
-        return value
-
-    if isinstance(value, str):
-        attr = getattr(torch, value, None)
-        if isinstance(attr, torch.dtype):
-            return attr
-        raise ValueError(f"Unknown torch dtype '{value}'")
-
-    raise TypeError(f"Unsupported dtype specification: {type(value)!r}")
+__all__ = [
+    "ALL_DTYPES",
+    "BatchedTemplate",
+    "BenchmarkResult",
+    "Candidate",
+    "CellKey",
+    "CellSummary",
+    "ClipSpec",
+    "EMASpec",
+    "FixedHPO",
+    "HPO",
+    "HPOConfig",
+    "HyperbandHPO",
+    "OptimizerSpec",
+    "OptunaHPO",
+    "PairwiseComparison",
+    "PrecisionSpec",
+    "ProbeRecord",
+    "RandomHPO",
+    "Rating",
+    "RunConfig",
+    "ScheduleSpec",
+    "SobolHPO",
+    "SpaceDim",
+    "SuccessiveHalvingHPO",
+    "Task",
+    "TaskMeta",
+    "TaskState",
+    "TaskSuite",
+    "TransferHPO",
+    "TrialEvaluator",
+    "TrialResult",
+    "ZoomedSHAHPO",
+    "available",
+    "available_clips",
+    "available_emas",
+    "available_precisions",
+    "available_schedules",
+    "cell_bracket",
+    "dtype_name",
+    "evaluate_probe",
+    "float_stochastic_round",
+    "fp8_quantize",
+    "get_task",
+    "grid",
+    "normalize_storage",
+    "register",
+    "resolve_clip",
+    "resolve_dtype",
+    "resolve_ema",
+    "resolve_hpo",
+    "resolve_optimizer",
+    "resolve_precision",
+    "resolve_schedule",
+    "run",
+    "storage_kwargs",
+    "suite",
+    "uniform_quantize",
+]

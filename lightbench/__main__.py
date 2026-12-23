@@ -1,6 +1,6 @@
-"""Allow running `python -m lightbench` to launch the LightBench CLI."""
+"""Allow running ``python -m lightbench`` to launch the CLI."""
 
-from .cli import app
+from lightbench.cli import app
 
 if __name__ == "__main__":
     app()
