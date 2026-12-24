@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
@@ -40,19 +41,29 @@ def _mle_step_point(passes: Sequence[float], fails: Sequence[float], lo: float, 
     return float(0.5 * (min(good) + max(good)))
 
 
-def cell_bracket(probes: Sequence[ProbeRecord]) -> tuple[float, float, float]:
-    """Return ``(lo, hi, point)`` difficulty bracket in ``[0, 1]`` for one cell's probes.
+def cell_bracket(probes: Sequence[ProbeRecord], *, max_d: float | None = None) -> tuple[float, float, float]:
+    """Return ``(lo, hi, point)`` difficulty bracket in raw ``d >= 0.0`` units for one cell's probes.
 
-    When probes overlap (a pass at higher difficulty than a fail), the bracket widens honestly to
-    ``[min_fail, max_pass]`` and ``point`` is the 1D MLE step threshold inside that interval.
+    When no failing probe exists yet, ``hi`` remains ``inf`` (unless ``lo`` has reached ``max_d``,
+    which closes the bracket at ``(lo, lo, lo)``) and ``point`` equals ``lo``. When probes overlap
+    (a pass at higher difficulty than a fail), the bracket widens honestly to ``[min_fail, max_pass]``
+    and ``point`` is the 1D MLE step threshold inside that bounded interval.
     """
     if not probes:
-        return (0.0, 1.0, 0.5)
+        return (0.0, math.inf, 0.0)
     passes = [p.difficulty for p in probes if p.solved]
     fails = [p.difficulty for p in probes if not p.solved]
     lo = max(passes) if passes else 0.0
-    hi = min(fails) if fails else 1.0
+    if not fails:
+        if max_d is not None and lo >= max_d - 1e-9:
+            return (lo, lo, lo)
+        return (lo, math.inf, lo)
+    hi = min(fails)
     if lo > hi:
+        if max(fails) < lo:
+            if max_d is not None and lo >= max_d - 1e-9:
+                return (hi, lo, _mle_step_point(passes, fails, hi, lo))
+            return (hi, math.inf, lo)
         lo, hi = hi, lo
         point = _mle_step_point(passes, fails, lo, hi)
         return (lo, hi, point)
@@ -76,28 +87,44 @@ def _normalize_weights(items: Sequence[tuple[str, str]], weight_by: str) -> np.n
 
 
 def _validate_agg(agg: str, p: float) -> None:
-    if agg not in ("mean", "pmean"):
-        raise ValueError(f"Unknown agg='{agg}'. Expected 'mean' or 'pmean'.")
+    if agg not in ("geomean", "mean", "pmean"):
+        raise ValueError(f"Unknown agg='{agg}'. Expected 'geomean', 'mean', or 'pmean'.")
     if agg == "pmean" and p <= 0.0:
         raise ValueError(f"pmean exponent p must be > 0, got {p}")
 
 
-def _agg_values(vals: np.ndarray, weights: np.ndarray, agg: str, p: float = 0.5) -> np.ndarray:
+def _agg_values(vals: np.ndarray, weights: np.ndarray, agg: str = "geomean", p: float = 0.5) -> np.ndarray:
     _validate_agg(agg, p)
     if vals.shape[-1] == 0:
         return np.zeros(vals.shape[:-1], dtype=np.float64)
+    nz = weights > 0
+    if not np.any(nz):
+        return np.zeros(vals.shape[:-1], dtype=np.float64)
+    w_nz = weights[nz]
+    v_nz = np.maximum(vals[..., nz], 0.0)
     if agg == "mean":
-        return vals @ weights
-    safe = np.clip(vals, 0.0, 1.0)
-    return np.power(np.power(safe, p) @ weights, 1.0 / p)
+        return v_nz @ w_nz
+    if agg == "geomean":
+        return np.expm1(np.log1p(v_nz) @ w_nz)
+    return np.power(np.power(v_nz, p) @ w_nz, 1.0 / p)
 
 
-def _boot_agg(vals: np.ndarray, idx: np.ndarray, agg: str, p: float = 0.5) -> np.ndarray:
+def _boot_agg(vals: np.ndarray, idx: np.ndarray, agg: str = "geomean", p: float = 0.5) -> np.ndarray:
     _validate_agg(agg, p)
-    sample = vals[idx]
+    sample = np.maximum(vals[idx], 0.0)
     if agg == "mean":
-        return np.mean(sample, axis=1) * 100.0
-    return np.power(np.mean(np.power(np.clip(sample, 0.0, 1.0), p), axis=1), 1.0 / p) * 100.0
+        return np.mean(sample, axis=1)
+    if agg == "geomean":
+        return np.expm1(np.mean(np.log1p(sample), axis=1))
+    return np.power(np.mean(np.power(sample, p), axis=1), 1.0 / p)
+
+
+def _fmt_d(v: float) -> str:
+    if math.isinf(v):
+        return "inf" if v > 0 else "-inf"
+    if math.isnan(v):
+        return "nan"
+    return f"{v:.2f}"
 
 
 def _fmt_steps(n: int) -> str:
@@ -150,8 +177,10 @@ class BenchmarkResult:
         task_meta: dict[str, dict[str, Any]] | None = None,
         statuses: dict[str, str] | None = None,
         candidate_axes: dict[str, dict[str, str]] | None = None,
+        schema_version: str = "2.2",
     ) -> None:
         self.probes: list[ProbeRecord] = list(probes)
+        self.schema_version: str = str(schema_version)
         seen_cells = set(expected_cells)
         self.candidate_axes: dict[str, dict[str, str]] = {k: dict(v) for k, v in (candidate_axes or {}).items()}
         for p in self.probes:
@@ -212,6 +241,14 @@ class BenchmarkResult:
     def families(self) -> tuple[str, ...]:
         fams = {self.task_meta.get(c[1], {}).get("family", "") for c in self.expected_cells}
         return tuple(sorted(f for f in fams if f))
+
+    def _task_max_d(self, task_name: str) -> float | None:
+        info = self.task_meta.get(task_name, {})
+        if "max_d" in info and info["max_d"] is not None:
+            return float(info["max_d"])
+        if self.schema_version < "2.2":
+            return 1.0
+        return None
 
     def _meta_for(self, task_name: str) -> tuple[str, tuple[str, ...]]:
         info = self.task_meta.get(task_name, {})
@@ -297,7 +334,9 @@ class BenchmarkResult:
         kept_cands = {c[0] for c in kept_cells}
         kept_axes = {k: v for k, v in self.candidate_axes.items() if k in kept_cands}
         kept_statuses = {k: v for k, v in self.statuses.items() if k in kept_cands}
-        return BenchmarkResult(kept_probes, kept_cells, self.task_meta, kept_statuses, kept_axes)
+        return BenchmarkResult(
+            kept_probes, kept_cells, self.task_meta, kept_statuses, kept_axes, schema_version=self.schema_version
+        )
 
     def _grouped_probes(self) -> dict[CellKey, list[ProbeRecord]]:
         grouped: dict[CellKey, list[ProbeRecord]] = defaultdict(list)
@@ -306,7 +345,7 @@ class BenchmarkResult:
         return grouped
 
     def cell_summaries(self) -> list[CellSummary]:
-        """Aggregate per-seed brackets into ``(candidate, task)`` summaries on ``0..100`` scale."""
+        """Aggregate per-seed brackets into ``(candidate, task)`` summaries in raw difficulty units."""
         by_seed = self._grouped_probes()
         by_ct: dict[tuple[str, str], list[CellKey]] = defaultdict(list)
         for key in self.expected_cells:
@@ -316,18 +355,19 @@ class BenchmarkResult:
         for (cand, task), keys in sorted(by_ct.items()):
             fam, tags = self._meta_for(task)
             axes = dict(self.candidate_axes.get(cand, {"optimizer": cand}))
+            max_d = self._task_max_d(task)
             los, his, pts = [], [], []
             probes_all: list[ProbeRecord] = []
             for key in keys:
                 plist = by_seed.get(key, [])
-                lo, hi, pt = cell_bracket(plist)
+                lo, hi, pt = cell_bracket(plist, max_d=max_d)
                 los.append(lo)
                 his.append(hi)
                 pts.append(pt)
                 probes_all.extend(plist)
-            lo_m = float(np.mean(los)) * 100.0
-            hi_m = float(np.mean(his)) * 100.0
-            pt_m = float(np.mean(pts)) * 100.0
+            lo_m = float(np.mean(los))
+            hi_m = float(np.mean(his)) if all(math.isfinite(h) for h in his) else math.inf
+            pt_m = float(np.mean(pts))
             best_p = max(
                 (p for p in probes_all if p.solved),
                 key=lambda p: p.difficulty,
@@ -358,10 +398,10 @@ class BenchmarkResult:
         self,
         *,
         weight_by: str = "family",
-        agg: str = "mean",
+        agg: str = "geomean",
         p: float = 0.5,
     ) -> dict[str, tuple[float, float, float]]:
-        """Fast deterministic ``(eval_lo, mid, eval_hi)`` on ``0..100`` scale per candidate."""
+        """Fast deterministic ``(eval_lo, mid, eval_hi)`` in raw difficulty units per candidate."""
         summaries = self.cell_summaries()
         by_cand: dict[str, list[CellSummary]] = defaultdict(list)
         for s in summaries:
@@ -371,12 +411,12 @@ class BenchmarkResult:
         for cand, slist in sorted(by_cand.items()):
             items = [(s.task, s.family) for s in slist]
             w = _normalize_weights(items, weight_by)
-            los = np.array([s.lo / 100.0 for s in slist], dtype=np.float64)
-            his = np.array([s.hi / 100.0 for s in slist], dtype=np.float64)
-            pts = np.array([s.score / 100.0 for s in slist], dtype=np.float64)
-            l_val = float(_agg_values(los, w, agg, p)) * 100.0
-            m_val = float(_agg_values(pts, w, agg, p)) * 100.0
-            h_val = float(_agg_values(his, w, agg, p)) * 100.0
+            los = np.array([s.lo for s in slist], dtype=np.float64)
+            his = np.array([s.hi for s in slist], dtype=np.float64)
+            pts = np.array([s.score for s in slist], dtype=np.float64)
+            l_val = float(_agg_values(los, w, agg, p))
+            m_val = float(_agg_values(pts, w, agg, p))
+            h_val = float(_agg_values(his, w, agg, p))
             out[cand] = (l_val, m_val, h_val)
         return out
 
@@ -385,12 +425,12 @@ class BenchmarkResult:
         *,
         group_by: str = "none",
         weight_by: str = "family",
-        agg: str = "mean",
+        agg: str = "geomean",
         p: float = 0.5,
         ci_level: float = 0.95,
         n_boot: int = 2000,
     ) -> list[Rating]:
-        """Compute deterministic evaluation brackets plus cross-task bootstrap CIs."""
+        """Compute deterministic evaluation brackets plus cross-task bootstrap CIs in raw difficulty units."""
         _validate_agg(agg, p)
         summaries = self.cell_summaries()
         if not summaries:
@@ -424,13 +464,14 @@ class BenchmarkResult:
             items = [(s.task, s.family) for s in slist]
             eff_weight_by = "task" if gb in ("family", "task") else weight_by
             w = _normalize_weights(items, eff_weight_by)
-            los = np.array([s.lo / 100.0 for s in slist], dtype=np.float64)
-            his = np.array([s.hi / 100.0 for s in slist], dtype=np.float64)
-            pts = np.array([s.score / 100.0 for s in slist], dtype=np.float64)
+            los = np.array([s.lo for s in slist], dtype=np.float64)
+            his = np.array([s.hi for s in slist], dtype=np.float64)
+            pts = np.array([s.score for s in slist], dtype=np.float64)
 
-            eval_lo = float(_agg_values(los, w, agg, p)) * 100.0
-            score = float(_agg_values(pts, w, agg, p)) * 100.0
-            eval_hi = float(_agg_values(his, w, agg, p)) * 100.0
+            all_his_finite = bool(np.all(np.isfinite(his[w > 0]))) if np.any(w > 0) else True
+            eval_lo = float(_agg_values(los, w, agg, p))
+            score = float(_agg_values(pts, w, agg, p))
+            eval_hi = float(_agg_values(his, w, agg, p)) if all_his_finite else math.inf
 
             n_items = len(slist)
             if n_items <= 1 or n_boot <= 0:
@@ -441,10 +482,13 @@ class BenchmarkResult:
                 idx = rng.choice(n_items, size=(n_boot, n_items), p=w)
                 lo_boot = _boot_agg(los, idx, agg, p)
                 mid_boot = _boot_agg(pts, idx, agg, p)
-                hi_boot = _boot_agg(his, idx, agg, p)
                 stat_se = float(np.std(mid_boot))
                 ci_lo = float(max(0.0, min(eval_lo, np.quantile(lo_boot, alpha / 2.0))))
-                ci_hi = float(min(100.0, max(eval_hi, np.quantile(hi_boot, 1.0 - alpha / 2.0))))
+                if all_his_finite:
+                    hi_boot = _boot_agg(his, idx, agg, p)
+                    ci_hi = float(max(eval_hi, np.quantile(hi_boot, 1.0 - alpha / 2.0)))
+                else:
+                    ci_hi = math.inf
 
             ratings.append(
                 Rating(
@@ -476,7 +520,7 @@ class BenchmarkResult:
         cand_b: str,
         *,
         weight_by: str = "family",
-        agg: str = "mean",
+        agg: str = "geomean",
         p: float = 0.5,
         ci_level: float = 0.95,
         n_boot: int = 2000,
@@ -498,16 +542,24 @@ class BenchmarkResult:
 
         items = [(a.task, a.family) for a, _ in common]
         w = _normalize_weights(items, weight_by)
-        a_lo = np.array([a.lo / 100.0 for a, _ in common], dtype=np.float64)
-        a_hi = np.array([a.hi / 100.0 for a, _ in common], dtype=np.float64)
-        b_lo = np.array([b.lo / 100.0 for _, b in common], dtype=np.float64)
-        b_hi = np.array([b.hi / 100.0 for _, b in common], dtype=np.float64)
-        a_mid = np.array([a.score / 100.0 for a, _ in common], dtype=np.float64)
-        b_mid = np.array([b.score / 100.0 for _, b in common], dtype=np.float64)
+        a_lo = np.array([a.lo for a, _ in common], dtype=np.float64)
+        a_hi = np.array([a.hi for a, _ in common], dtype=np.float64)
+        b_lo = np.array([b.lo for _, b in common], dtype=np.float64)
+        b_hi = np.array([b.hi for _, b in common], dtype=np.float64)
+        a_mid = np.array([a.score for a, _ in common], dtype=np.float64)
+        b_mid = np.array([b.score for _, b in common], dtype=np.float64)
 
-        eval_lo = (float(_agg_values(a_lo, w, agg, p)) - float(_agg_values(b_hi, w, agg, p))) * 100.0
-        eval_hi = (float(_agg_values(a_hi, w, agg, p)) - float(_agg_values(b_lo, w, agg, p))) * 100.0
-        delta = (float(_agg_values(a_mid, w, agg, p)) - float(_agg_values(b_mid, w, agg, p))) * 100.0
+        nz_w = w > 0
+        a_hi_finite = bool(np.all(np.isfinite(a_hi[nz_w]))) if np.any(nz_w) else True
+        b_hi_finite = bool(np.all(np.isfinite(b_hi[nz_w]))) if np.any(nz_w) else True
+        a_lo_agg = float(_agg_values(a_lo, w, agg, p))
+        a_mid_agg = float(_agg_values(a_mid, w, agg, p))
+        b_lo_agg = float(_agg_values(b_lo, w, agg, p))
+        b_mid_agg = float(_agg_values(b_mid, w, agg, p))
+
+        eval_lo = -math.inf if not b_hi_finite else (a_lo_agg - float(_agg_values(b_hi, w, agg, p)))
+        eval_hi = math.inf if not a_hi_finite else (float(_agg_values(a_hi, w, agg, p)) - b_lo_agg)
+        delta = a_mid_agg - b_mid_agg
 
         winner: str | None = None
         if eval_lo > 0.0:
@@ -523,11 +575,17 @@ class BenchmarkResult:
         else:
             rng = np.random.default_rng(0)
             idx = rng.choice(n_items, size=(n_boot, n_items), p=w)
-            d_lo = _boot_agg(a_lo, idx, agg, p) - _boot_agg(b_hi, idx, agg, p)
             d_mid = _boot_agg(a_mid, idx, agg, p) - _boot_agg(b_mid, idx, agg, p)
-            d_hi = _boot_agg(a_hi, idx, agg, p) - _boot_agg(b_lo, idx, agg, p)
-            ci_lo = float(min(eval_lo, np.quantile(d_lo, alpha / 2.0)))
-            ci_hi = float(max(eval_hi, np.quantile(d_hi, 1.0 - alpha / 2.0)))
+            if b_hi_finite:
+                d_lo = _boot_agg(a_lo, idx, agg, p) - _boot_agg(b_hi, idx, agg, p)
+                ci_lo = float(min(eval_lo, np.quantile(d_lo, alpha / 2.0)))
+            else:
+                ci_lo = -math.inf
+            if a_hi_finite:
+                d_hi = _boot_agg(a_hi, idx, agg, p) - _boot_agg(b_lo, idx, agg, p)
+                ci_hi = float(max(eval_hi, np.quantile(d_hi, 1.0 - alpha / 2.0)))
+            else:
+                ci_hi = math.inf
             prob = float(np.mean(d_mid > 0.0) + 0.5 * np.mean(d_mid == 0.0))
 
         return PairwiseComparison(
@@ -547,7 +605,7 @@ class BenchmarkResult:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         header = {
-            "__lightbench__": "2.1",
+            "__lightbench__": "2.2",
             "expected_cells": [list(c) for c in self.expected_cells],
             "candidate_axes": self.candidate_axes,
             "task_meta": self.task_meta,
@@ -562,12 +620,13 @@ class BenchmarkResult:
 
     @classmethod
     def load(cls, *paths: str | Path) -> BenchmarkResult:
-        """Load and merge one or more LightBench 2.0/2.1 JSONL result files."""
+        """Load and merge one or more LightBench 2.0/2.1/2.2 JSONL result files."""
         probes: list[ProbeRecord] = []
         expected_cells: set[CellKey] = set()
         task_meta: dict[str, dict[str, Any]] = {}
         statuses: dict[str, str] = {}
         candidate_axes: dict[str, dict[str, str]] = {}
+        versions: list[str] = []
         for raw_path in paths:
             with Path(raw_path).open("r", encoding="utf-8") as f:
                 for line in f:
@@ -580,6 +639,7 @@ class BenchmarkResult:
                     if "__lightbench_status__" in obj:
                         statuses.update({str(k): str(v) for k, v in obj["__lightbench_status__"].items()})
                     elif obj.get("__lightbench__"):
+                        versions.append(str(obj["__lightbench__"]))
                         for c in obj.get("expected_cells", ()):
                             if len(c) == 3:
                                 expected_cells.add((str(c[0]), str(c[1]), int(c[2])))
@@ -609,7 +669,8 @@ class BenchmarkResult:
                         probes.append(rec)
                         expected_cells.add((rec.candidate, rec.task, rec.seed))
                         candidate_axes.setdefault(rec.candidate, dict(rec.axes))
-        return cls(probes, sorted(expected_cells), task_meta, statuses, candidate_axes)
+        schema_ver = min(versions) if versions else "2.2"
+        return cls(probes, sorted(expected_cells), task_meta, statuses, candidate_axes, schema_version=schema_ver)
 
     def format_table(self, ratings: Sequence[Rating], *, markdown: bool = False) -> str:
         """Format aggregated ratings as a compact readable table."""
@@ -630,9 +691,9 @@ class BenchmarkResult:
             [
                 r.group,
                 r.candidate,
-                f"{r.score:5.1f}",
-                f"[{r.eval_lo:4.1f}, {r.eval_hi:4.1f}]",
-                f"[{r.ci_lo:4.1f}, {r.ci_hi:4.1f}]",
+                f"{r.score:5.2f}",
+                f"[{_fmt_d(r.eval_lo)}, {_fmt_d(r.eval_hi)}]",
+                f"[{_fmt_d(r.ci_lo)}, {_fmt_d(r.ci_hi)}]",
                 f"{r.n_probed_tasks}/{r.n_tasks}",
                 str(r.n_probes),
                 f"{r.hp_solve_rate * 100:4.0f}%",
@@ -660,15 +721,17 @@ class BenchmarkResult:
                 s = lookup.get((task, cand))
                 if s is None or s.probes == 0:
                     row.append("-")
-                elif abs(s.hi - s.lo) < 0.05:
-                    row.append(f"{s.score:4.1f}")
+                elif not math.isfinite(s.hi):
+                    row.append(f"[{s.lo:.2f},inf]")
+                elif abs(s.hi - s.lo) < 0.005:
+                    row.append(f"{s.score:.2f}")
                 else:
-                    row.append(f"[{s.lo:3.0f},{s.hi:3.0f}]")
+                    row.append(f"[{s.lo:.2f},{s.hi:.2f}]")
             rows.append(row)
         return _format_markdown_or_text(headers, rows, markdown)
 
-    def audit(self, *, redundancy_threshold: float = 0.90) -> Any:
+    def audit(self, *, redundancy_threshold: float = 0.90, agg: str = "geomean") -> Any:
         """Run self-auditing diagnostics (ICC, SNR, saturation, redundancy, effective rank)."""
         from lightbench.audit import audit_result
 
-        return audit_result(self, redundancy_threshold=redundancy_threshold)
+        return audit_result(self, redundancy_threshold=redundancy_threshold, agg=agg)

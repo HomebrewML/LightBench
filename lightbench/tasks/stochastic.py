@@ -25,15 +25,16 @@ class NoisyQuadratic(Task):
         default_steps=1536,
         cost_hint=0.7,
         stochastic=True,
+        max_d=8.0,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"σ={10.0 ** (-2.2 + 2.0 * d):.2g}"
+        return f"σ={10.0 ** (-2.2 + 1.0 * d):.2g}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
         self.dim = 16
-        self.sigma = 10.0 ** (-2.2 + 2.0 * difficulty)
+        self.sigma = 10.0 ** (-2.2 + 1.0 * difficulty)
         gen = make_cpu_generator(seed, salt=20)
         q, _ = torch.linalg.qr(torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64))
         eigs = torch.logspace(0.0, -1.0, self.dim, dtype=torch.float64)
@@ -66,15 +67,16 @@ class HeavyTailNoise(Task):
         default_steps=1536,
         cost_hint=0.7,
         stochastic=True,
+        max_d=8.0,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"ν={8.0 ** (1.0 - d):.2f},σ={0.01 * (10.0 ** (1.2 * d)):.2g}"
+        return f"ν={max(1.0, 8.0 ** (1.0 - d)):.2f},σ={0.01 * (10.0 ** (1.2 * d)):.2g}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
         self.dim = 16
-        self.df = 8.0 ** (1.0 - difficulty)
+        self.df = max(1.0, 8.0 ** (1.0 - difficulty))
         self.sigma = 0.01 * (10.0 ** (1.2 * difficulty))
         self.clamp = 200.0
         gen = make_cpu_generator(seed, salt=21)
@@ -110,30 +112,36 @@ class GradientSpikes(Task):
     meta = TaskMeta(
         name="gradient_spikes",
         family="stochastic",
-        summary="16x16 matrix quadratic with rare 2% multiplicative curvature spikes up to 3162x.",
+        summary="Rotated 16x16 matrix quadratic (κ=10..316) with per-row 8% multiplicative curvature spikes up to 2.0e4x.",
         tags=frozenset({"convex", "stochastic", "matrix", "outliers"}),
         default_steps=1536,
         cost_hint=0.7,
         stochastic=True,
+        max_d=6.0,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"spike={10.0 ** (0.5 + 3.0 * d):.1e}x"
+        return f"spike={10.0 ** (0.5 + 3.8 * d):.1e}x,κ=1e{1.0 + 1.5 * d:.1f}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
         self.dim = 16
-        self.spike = 10.0 ** (0.5 + 3.0 * difficulty)
-        self.prob = 0.02
-        w0 = torch.randn(self.dim, self.dim, generator=make_cpu_generator(seed, salt=22), dtype=torch.float64)
+        self.spike = 10.0 ** (0.5 + 3.8 * difficulty)
+        self.prob = 0.08
+        gen = make_cpu_generator(seed, salt=22)
+        q, _ = torch.linalg.qr(torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64))
+        eigs = torch.logspace(0.0, -(0.5 + 0.75 * difficulty), self.dim, dtype=torch.float64)
+        self.a_mat = (q @ torch.diag(eigs) @ q.T).to(device=device, dtype=dtype)
+        w0 = torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64)
         super().__init__(difficulty, device, dtype, seed, (w0,), target_metric=1e-2)
 
     def sample_batch(self, step: int, gen: torch.Generator) -> Tensor:
-        mask = (torch.rand((self.dim, self.dim), generator=gen) < self.prob).to(torch.float32)
-        return (1.0 + (self.spike - 1.0) * mask).to(device=self.device, dtype=self.dtype)
+        mask = (torch.rand((self.dim,), generator=gen) < self.prob).to(torch.float32)
+        return ((1.0 + (self.spike - 1.0) * mask) / float(self.dim)).to(device=self.device, dtype=self.dtype)
 
     def loss_batch(self, stacked: tuple[Tensor, ...], batch: Tensor, step: int, state: TaskState) -> Tensor:
-        return (stacked[0].square() * batch.unsqueeze(0)).mean(dim=(-1, -2))
+        row_err = torch.matmul(self.a_mat, stacked[0]).square().mean(dim=-1)
+        return (row_err * batch.unsqueeze(0)).sum(dim=-1)
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
         return _rms(stacked[0])
@@ -149,6 +157,7 @@ class CorrelatedNoise(Task):
         default_steps=1536,
         cost_hint=0.7,
         stochastic=True,
+        max_d=4.0,
     )
 
     @classmethod
@@ -161,13 +170,13 @@ class CorrelatedNoise(Task):
         self.rho = 1.0 - 1.0 / self.tau
         self.scale_new = math.sqrt(max(0.0, 1.0 - self.rho * self.rho))
         self.sigma = 0.20
-        w0 = torch.randn(self.dim, self.dim, generator=make_cpu_generator(seed, salt=23), dtype=torch.float64)
+        gen = make_cpu_generator(seed, salt=23)
+        w0 = torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64)
+        self.xi0 = torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float32).to(device=device, dtype=dtype)
         super().__init__(difficulty, device, dtype, seed, (w0,), target_metric=0.05)
 
     def new_state(self, n: int, steps: int | None = None) -> TaskState:
-        return TaskState(
-            shared={"xi": torch.zeros(self.dim, self.dim, device=self.device, dtype=self.dtype), "last_step": -1}
-        )
+        return TaskState(shared={"xi": self.xi0.clone(), "last_step": -1})
 
     def sample_batch(self, step: int, gen: torch.Generator) -> Tensor:
         return torch.randn((self.dim, self.dim), generator=gen, dtype=torch.float32).to(
@@ -197,18 +206,19 @@ class BatchSizeScaling(Task):
         default_steps=1024,
         cost_hint=0.7,
         stochastic=True,
+        max_d=2.0,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
         b = round(32.0 * (2.0 ** (5.0 * d)))
-        s = max(16, 32768 // b)
+        s = max(1, round(1024.0 * (2.0 ** (-5.0 * d))))
         return f"B={b},steps={s}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
         self.dim = 16
         self.batch_size = round(32.0 * (2.0 ** (5.0 * difficulty)))
-        self.eff_steps = max(16, 32768 // self.batch_size)
+        self.eff_steps = max(1, round(1024.0 * (2.0 ** (-5.0 * difficulty))))
         self.sigma_eff = 0.06 / math.sqrt(self.batch_size)
         gen = make_cpu_generator(seed, salt=71)
         q, _ = torch.linalg.qr(torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64))
@@ -220,7 +230,7 @@ class BatchSizeScaling(Task):
         super().__init__(difficulty, device, dtype, seed, (w0,), target_metric=0.05)
 
     def effective_steps(self, steps: int) -> int:
-        return max(16, round(self.eff_steps * (float(steps) / float(self.meta.default_steps))))
+        return max(1, round(self.eff_steps * (float(steps) / float(self.meta.default_steps))))
 
     def sample_batch(self, step: int, gen: torch.Generator) -> Tensor:
         return torch.randn((self.dim, self.dim), generator=gen, dtype=torch.float32).to(

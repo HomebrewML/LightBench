@@ -24,14 +24,15 @@ class IllConditioned(Task):
         tags=frozenset({"convex", "deterministic", "vector"}),
         default_steps=1024,
         cost_hint=0.5,
+        max_d=4.0,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"κ={10.0 ** (1.0 + 7.0 * d):.1e}"
+        return f"κ={10.0 ** (1.0 + 12.0 * d):.1e}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
-        self.kappa = 10.0 ** (1.0 + 7.0 * difficulty)
+        self.kappa = 10.0 ** (1.0 + 12.0 * difficulty)
         x0 = torch.randn(256, generator=make_cpu_generator(seed, salt=1), dtype=torch.float64)
         self.lam = (self.kappa ** (-torch.linspace(0.0, 1.0, 256, dtype=torch.float64))).to(device=device, dtype=dtype)
         super().__init__(difficulty, device, dtype, seed, (x0,), target_metric=1e-2)
@@ -52,15 +53,16 @@ class KroneckerQuadratic(Task):
         tags=frozenset({"convex", "deterministic", "matrix", "second_order"}),
         default_steps=1024,
         cost_hint=1.0,
+        max_d=8.0,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"κ={10.0 ** (1.0 + 5.0 * d):.1e}"
+        return f"κ={10.0 ** (1.0 + 7.0 * d):.1e}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
         dim = 32
-        self.kappa = 10.0 ** (1.0 + 5.0 * difficulty)
+        self.kappa = 10.0 ** (1.0 + 7.0 * difficulty)
         gen = make_cpu_generator(seed, salt=2)
         w0 = torch.randn(dim, dim, generator=gen, dtype=torch.float64)
         q_l, _ = torch.linalg.qr(torch.randn(dim, dim, generator=gen, dtype=torch.float64))
@@ -86,6 +88,7 @@ class SylvesterQuadratic(Task):
         tags=frozenset({"convex", "deterministic", "matrix", "second_order"}),
         default_steps=1024,
         cost_hint=1.0,
+        max_d=8.0,
     )
 
     @classmethod
@@ -129,14 +132,15 @@ class LayerScale(Task):
         tags=frozenset({"convex", "deterministic", "multi_layer", "matrix"}),
         default_steps=1024,
         cost_hint=0.7,
+        max_d=4.0,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"ratio=1e{1.0 + 7.0 * d:.1f}"
+        return f"ratio=1e{1.0 + 12.0 * d:.1f}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
-        exp = 1.0 + 7.0 * difficulty
+        exp = 1.0 + 12.0 * difficulty
         gen = make_cpu_generator(seed, salt=3)
         shapes = ((32, 32), (64, 16), (16, 64), (64,))
         params = tuple(torch.randn(s, generator=gen, dtype=torch.float64) for s in shapes)
@@ -156,27 +160,28 @@ class InitScale(Task):
     meta = TaskMeta(
         name="init_scale",
         family="conditioning",
-        summary="Three mixed-shape matrix layers with rotated κ=100 curvature and multi-decade initial radii; worst relative RMS.",
+        summary="Three mixed-shape matrix layers with rotated κ=1e2..1e5 curvature and multi-decade initial radii; worst relative RMS.",
         tags=frozenset({"convex", "deterministic", "multi_layer", "matrix"}),
         default_steps=1024,
         cost_hint=0.7,
+        max_d=4.0,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"ratio=1e{1.0 + 2.5 * d:.1f}"
+        return f"ratio=1e{1.0 + 4.5 * d:.1f},κ=1e{2.0 + 3.0 * d:.1f}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
-        exp = 1.0 + 2.5 * difficulty
+        exp = 1.0 + 4.5 * difficulty
         gen = make_cpu_generator(seed, salt=4)
         shapes = ((48, 8), (8, 48), (24, 24))
-        radii = (10.0 ** (0.35 * exp), 1.0, 10.0 ** (-0.65 * exp))
+        radii = (10.0 ** (0.30 * exp), 1.0, 10.0 ** (-0.70 * exp))
         params = tuple(torch.randn(s, generator=gen, dtype=torch.float64) * r for s, r in zip(shapes, radii))
         self.init_rms = tuple(max(float(p.square().mean().sqrt().item()), 1e-12) for p in params)
         mats: list[Tensor] = []
         for d0, _ in shapes:
             q, _ = torch.linalg.qr(torch.randn(d0, d0, generator=gen, dtype=torch.float64))
-            eigs = torch.logspace(0.0, -1.0, d0, dtype=torch.float64)
+            eigs = torch.logspace(0.0, -(1.0 + 1.5 * difficulty), d0, dtype=torch.float64)
             mats.append((q @ torch.diag(eigs) @ q.T).to(device=device, dtype=dtype))
         self.a_mats = tuple(mats)
         super().__init__(difficulty, device, dtype, seed, params, target_metric=1e-2)
@@ -186,7 +191,7 @@ class InitScale(Task):
         return (losses[0] + losses[1] + losses[2]) * 16.0
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
-        return torch.stack([_rms(p) / r0 for p, r0 in zip(stacked, self.init_rms)], dim=-1).max(dim=-1).values
+        return torch.stack([_rms(p.float()) / r0 for p, r0 in zip(stacked, self.init_rms)], dim=-1).max(dim=-1).values
 
 
 @register
@@ -194,19 +199,20 @@ class PrecisionSwamping(Task):
     meta = TaskMeta(
         name="precision_swamping",
         family="conditioning",
-        summary="Rotated 32D quadratic shifted to bf16-exact x*∈[8,12] exposing RTN rounding swamping.",
+        summary="Rotated 64D quadratic shifted to bf16-exact x*∈[8,12] exposing RTN rounding swamping.",
         tags=frozenset({"convex", "deterministic", "precision", "vector"}),
         default_steps=1536,
         cost_hint=0.6,
+        max_d=4.0,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"κ={10.0 ** (1.0 + 3.5 * d):.1e}"
+        return f"κ={10.0 ** (1.0 + 7.0 * d):.1e}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
-        dim = 32
-        self.kappa = 10.0 ** (1.0 + 3.5 * difficulty)
+        dim = 64
+        self.kappa = 10.0 ** (1.0 + 7.0 * difficulty)
         gen = make_cpu_generator(seed, salt=50)
         q, _ = torch.linalg.qr(torch.randn(dim, dim, generator=gen, dtype=torch.float64))
         self.q_mat = q.to(device=device, dtype=dtype)

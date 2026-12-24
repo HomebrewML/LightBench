@@ -113,6 +113,7 @@ class TaskMeta:
     supported_dtypes: frozenset[torch.dtype] = ALL_DTYPES
     stagnation_pruning: bool = True
     stochastic: bool = False
+    max_d: float = 8.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -125,6 +126,7 @@ class TaskMeta:
             "supported_dtypes": sorted(dtype_name(d) for d in self.supported_dtypes),
             "stagnation_pruning": self.stagnation_pruning,
             "stochastic": self.stochastic,
+            "max_d": self.max_d,
         }
 
 
@@ -170,7 +172,7 @@ CellKey = tuple[str, str, int]  # (candidate_name, task_name, seed)
 
 @dataclass(frozen=True, slots=True)
 class ProbeRecord:
-    """Outcome of testing one candidate at one continuous difficulty ``d in [0, 1]``."""
+    """Outcome of testing one candidate at one continuous unbounded difficulty ``d >= 0.0``."""
 
     candidate: str
     axes: dict[str, str]
@@ -303,7 +305,7 @@ class ProbeRecord:
 
 @dataclass(frozen=True, slots=True)
 class CellSummary:
-    """Bracketed difficulty summary (0..100 scale) for one ``(candidate, task)``."""
+    """Bracketed difficulty summary in raw difficulty units ``d >= 0.0`` for one ``(candidate, task)``."""
 
     candidate: str
     axes: dict[str, str]

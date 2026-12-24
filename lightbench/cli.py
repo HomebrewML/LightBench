@@ -32,13 +32,15 @@ def tasks(
         tags=tag or None,
         dtypes=dtype or None,
     )
-    headers = ["Family", "Task", "Steps", "Range (d=0 -> d=1)", "Dtypes", "Tags"]
+    headers = ["Family", "Task", "Steps", "Range (d=0 -> d=1; max_d)", "Dtypes", "Tags"]
     rows = []
     for t in s.tasks:
         m = t.meta
         d0, d1 = t.describe_difficulty(0.0), t.describe_difficulty(1.0)
         dts = ",".join(sorted(dtype_name(d) for d in m.supported_dtypes))
-        rows.append([m.family, m.name, str(m.default_steps), f"{d0} -> {d1}", dts, ",".join(sorted(m.tags))])
+        rows.append(
+            [m.family, m.name, str(m.default_steps), f"{d0} -> {d1} (max_d={m.max_d:g})", dts, ",".join(sorted(m.tags))]
+        )
     typer.echo(_format_markdown_or_text(headers, rows, markdown))
 
 
@@ -137,7 +139,7 @@ def run(
     tol: float = typer.Option(0.05, "--tol", help="Per-cell difficulty bracket width target."),
     max_eval_width: float = typer.Option(0.04, "--max-eval-width", help="Aggregate eval bracket width target."),
     weight_by: str = typer.Option("family", "--weight-by", help="Weighting: family | task."),
-    agg: str = typer.Option("mean", "--agg", help="Aggregation: mean | pmean."),
+    agg: str = typer.Option("geomean", "--agg", help="Aggregation: geomean | mean | pmean."),
     seeds: int = typer.Option(1, "--seeds", help="Number of random seeds per task."),
     step_scale: float = typer.Option(1.0, "--steps-scale", help="Multiply each task's default steps."),
     weight_decay: float = typer.Option(0.0, "--weight-decay", help="Weight decay passed to optimizers."),
@@ -230,7 +232,7 @@ def run(
 
 @app.command()
 def report(
-    files: list[Path] = typer.Argument(..., help="One or more LightBench 2.0/2.1 JSONL files."),
+    files: list[Path] = typer.Argument(..., help="One or more LightBench 2.0/2.1/2.2 JSONL files."),
     candidate: list[str] = typer.Option([], "--candidate", help="Filter to candidate label(s)."),
     opt: list[str] = typer.Option([], "--opt", help="Filter to optimizer name(s)."),
     hpo: list[str] = typer.Option([], "--hpo", help="Filter to HPO name(s)."),
@@ -248,7 +250,7 @@ def report(
         help="Group by: none | family | task | optimizer | hpo | precision | storage | schedule | clip | ema.",
     ),
     weight_by: str = typer.Option("family", "--weight-by", help="Weighting: family | task."),
-    agg: str = typer.Option("mean", "--agg", help="Aggregation: mean | pmean."),
+    agg: str = typer.Option("geomean", "--agg", help="Aggregation: geomean | mean | pmean."),
     compare: str | None = typer.Option(None, "--compare", help="Pairwise comparison formatted as A,B."),
     matrix: bool = typer.Option(False, "--matrix", help="Print per-task matrix."),
     markdown: bool = typer.Option(False, "--markdown", help="Format tables as Markdown."),
@@ -289,7 +291,7 @@ def report(
 
 @app.command()
 def audit(
-    files: list[Path] = typer.Argument(..., help="One or more LightBench 2.0/2.1 JSONL files."),
+    files: list[Path] = typer.Argument(..., help="One or more LightBench 2.0/2.1/2.2 JSONL files."),
     candidate: list[str] = typer.Option([], "--candidate", help="Filter to candidate label(s)."),
     opt: list[str] = typer.Option([], "--opt", help="Filter to optimizer name(s)."),
     precision: list[str] = typer.Option([], "--precision", help="Filter to precision preset(s)."),

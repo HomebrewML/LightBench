@@ -35,7 +35,8 @@ class Task(ABC):
     Subclasses define ``meta``, ``describe_difficulty(d)``, ``__init__`` (calling
     ``super().__init__`` with ``init_params`` and ``target_metric``), ``loss_batch``,
     and ``metric_batch``. An instance IS a deterministic problem template at a
-    specific ``(difficulty, device, dtype, seed)``.
+    specific ``(difficulty, device, dtype, seed)`` with ``d >= 0.0`` calibrated
+    on ``[0, 1]`` and physical guard ``meta.max_d``.
     """
 
     meta: TaskMeta
@@ -220,7 +221,7 @@ def get_template(
 ) -> Task:
     """Return a deterministically cached ``Task`` instance reused across optimizers."""
     t = get_task(task) if isinstance(task, str) else task
-    diff_key = round(min(1.0, max(0.0, float(difficulty))), 6)
+    diff_key = round(max(0.0, float(difficulty)), 6)
     return _cached_template(t.meta.name, diff_key, str(torch.device(device)), dtype, int(seed))
 
 

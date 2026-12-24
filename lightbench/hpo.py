@@ -312,7 +312,9 @@ class TrialEvaluator:
         init_m = max(self.template.init_metric, 1e-12)
         diverge_cap = max(init_m * 1e4, 1e6)
         stagnation_ok = self.template.meta.stagnation_pruning
+        eff_check = min(check_every, max(1, steps // 2)) if steps < check_every * 2 else check_every
         confirm_needed = 2 if self.template.meta.stochastic else 1
+        confirm_needed = min(confirm_needed, max(1, steps // max(1, eff_check)))
 
         replicas = self._spawn_precision_replicas(n_cfg)
         active_ids = list(range(n_cfg))
@@ -649,7 +651,7 @@ class TrialEvaluator:
             if use_ema:
                 _update_ema(step)
 
-            is_check = (step_num % check_every == 0) or (step_num in rung_set)
+            is_check = (step_num % eff_check == 0) or (step_num in rung_set) or (step_num == steps)
             if not is_check:
                 continue
 
@@ -703,7 +705,7 @@ class TrialEvaluator:
 
             if step_num in rung_set and step_num < steps and len(active_ids) > 2:
                 candidates = list(range(len(active_ids)))
-                if stagnation_ok and step_num >= check_every * 2:
+                if stagnation_ok and step_num >= eff_check * 2:
                     improving = [
                         p for p in candidates if best_metrics[active_ids[p]] < prev_rung_best[active_ids[p]] * 0.99
                     ]
@@ -1182,6 +1184,32 @@ def evaluate_probe(
     eff_check = hpo.check_every if isinstance(hpo, HPOConfig) else check_every
     max_evals = int(round(hpo_obj.budget * eff_steps)) if hpo_obj.budget is not None else None
     space = opt_spec.active_space(template.init_params)
+
+    if not math.isfinite(template.init_metric) or any(not torch.isfinite(p).all() for p in template.init_params):
+        meta = template.task.meta
+        return ProbeRecord(
+            candidate=cand_name,
+            axes=axes,
+            task=meta.name,
+            family=meta.family,
+            tags=tuple(sorted(meta.tags)),
+            seed=int(template.seed),
+            difficulty=template.difficulty,
+            difficulty_desc=template.difficulty_desc,
+            solved=False,
+            progress=0.0,
+            best_metric=math.inf,
+            init_metric=template.init_metric,
+            target_metric=template.target_metric,
+            steps_used=0,
+            steps_budget=eff_steps,
+            step_evals=0,
+            configs_tried=0,
+            wall_seconds=0.0,
+            hparams={},
+            weight_decay=weight_decay,
+            configs_solved=0,
+        )
 
     t0 = time.perf_counter()
     evaluator = TrialEvaluator(
