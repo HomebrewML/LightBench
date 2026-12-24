@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 from pathlib import Path
 
 import pytest
@@ -61,9 +63,10 @@ def _probe(
 
 
 def test_cell_bracket_exact_and_mle_overlap() -> None:
-    assert cell_bracket([]) == (0.0, 1.0, 0.5)
+    assert cell_bracket([]) == (0.0, math.inf, 0.0)
     assert cell_bracket([_probe("A", "t", "f", "float32", 0.0, False)]) == (0.0, 0.0, 0.0)
-    assert cell_bracket([_probe("A", "t", "f", "float32", 1.0, True)]) == (1.0, 1.0, 1.0)
+    assert cell_bracket([_probe("A", "t", "f", "float32", 1.0, True)]) == (1.0, math.inf, 1.0)
+    assert cell_bracket([_probe("A", "t", "f", "float32", 1.0, True)], max_d=1.0) == (1.0, 1.0, 1.0)
     assert cell_bracket(
         [
             _probe("A", "t", "f", "float32", 0.25, True),
@@ -85,23 +88,68 @@ def test_cell_bracket_exact_and_mle_overlap() -> None:
     assert hi == pytest.approx(0.8)
     assert lo <= pt <= hi
 
+    # Inversion with no failure above max pass keeps hi = inf.
+    lo2, hi2, pt2 = cell_bracket(
+        [
+            _probe("A", "t", "f", "float32", 0.3, False),
+            _probe("A", "t", "f", "float32", 0.8, True),
+        ]
+    )
+    assert lo2 == pytest.approx(0.3)
+    assert math.isinf(hi2)
+    assert pt2 == pytest.approx(0.8)
 
-def test_dual_uncertainty_weighting_and_pmean_validation() -> None:
+
+def test_dual_uncertainty_weighting_and_geomean_properties() -> None:
     probes = [
         _probe("A", "t1", "f1", "float32", 0.0, False),
         _probe("A", "t2", "f1", "float32", 1.0, True),
         _probe("A", "t3", "f2", "float32", 1.0, True),
     ]
-    res = BenchmarkResult(probes)
-    r_fam = res.aggregate(weight_by="family", n_boot=1000)[0]
-    r_task = res.aggregate(weight_by="task", n_boot=1000)[0]
+    meta = {
+        "t1": {"family": "f1", "max_d": 1.0},
+        "t2": {"family": "f1", "max_d": 1.0},
+        "t3": {"family": "f2", "max_d": 1.0},
+    }
+    res = BenchmarkResult(probes, task_meta=meta)
+    r_fam = res.aggregate(weight_by="family", agg="mean", n_boot=1000)[0]
+    r_task = res.aggregate(weight_by="task", agg="mean", n_boot=1000)[0]
 
     assert r_fam.eval_lo == pytest.approx(r_fam.eval_hi)
-    assert r_fam.score == pytest.approx(75.0)
-    assert r_task.score == pytest.approx(200.0 / 3.0)
+    assert r_fam.score == pytest.approx(0.75)
+    assert r_task.score == pytest.approx(2.0 / 3.0)
     assert r_fam.step_evals == 1500
     assert r_fam.stat_se > 0.0
     assert r_fam.ci_lo < r_fam.eval_lo or r_fam.ci_hi > r_fam.eval_hi
+
+    # Default geomean is scale-faithful and outlier-resistant vs arithmetic mean.
+    p_unif = [
+        _probe("U", "t1", "f1", "float32", 1.5, True),
+        _probe("U", "t2", "f2", "float32", 1.5, True),
+    ]
+    r_unif = BenchmarkResult(p_unif).aggregate(n_boot=0)[0]
+    assert r_unif.score == pytest.approx(1.5)
+    assert math.isinf(r_unif.eval_hi) and math.isinf(r_unif.ci_hi)
+
+    p_out = [
+        _probe("O", "t1", "f1", "float32", 4.0, True),
+        _probe("O", "t2", "f2", "float32", 0.5, True),
+        _probe("O", "t3", "f3", "float32", 0.5, True),
+        _probe("O", "t4", "f4", "float32", 0.5, True),
+    ]
+    meta_out = {f"t{i}": {"family": f"f{i}", "max_d": 5.0} for i in range(1, 5)}
+    res_out = BenchmarkResult(p_out, task_meta=meta_out)
+    g_out = res_out.aggregate(agg="geomean", n_boot=0)[0].score
+    m_out = res_out.aggregate(agg="mean", n_boot=0)[0].score
+    p_out_s = res_out.aggregate(agg="pmean", p=0.5, n_boot=0)[0].score
+    assert g_out < m_out
+    assert p_out_s > 1.0  # unclipped pmean!
+
+    # Compare with unbracketed candidate stays finite-NaN-free: [2.0, inf] - [0.0, 0.5] = [1.5, inf].
+    p_cmp = [_probe("A", "t1", "f1", "float32", 2.0, True), _probe("B", "t1", "f1", "float32", 0.5, False)]
+    cmp_inf = BenchmarkResult(p_cmp).compare("A", "B", n_boot=100)
+    assert cmp_inf.eval_lo == pytest.approx(1.5) and math.isinf(cmp_inf.eval_hi)
+    assert cmp_inf.deterministic_winner == "A"
 
     with pytest.raises(ValueError, match="p must be > 0"):
         res.aggregate(agg="pmean", p=0.0)
@@ -139,13 +187,19 @@ def test_multi_axis_filter_group_compare_and_jsonl_roundtrip(tmp_path: Path) -> 
     res = BenchmarkResult(
         probes,
         expected_cells=expected,
-        task_meta={"t1": {"family": "f1", "tags": ["convex"]}, "t_unprobed": {"family": "f2", "tags": ["neural"]}},
+        task_meta={
+            "t1": {"family": "f1", "tags": ["convex"], "max_d": 1.0},
+            "t_unprobed": {"family": "f2", "tags": ["neural"], "max_d": 1.0},
+        },
         statuses={"A[fp32]": "settled", "B[bf16]": "pruned_separated"},
     )
 
     path = tmp_path / "run.jsonl"
     res.save(path)
+    header = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    assert header["__lightbench__"] == "2.2"
     loaded = BenchmarkResult.load(path)
+    assert loaded.schema_version == "2.2"
     assert len(loaded.probes) == 4
     assert ("A[bf16]", "t_unprobed", 0) in loaded.expected_cells
     assert loaded.statuses["B[bf16]"] == "pruned_separated"
@@ -157,7 +211,19 @@ def test_multi_axis_filter_group_compare_and_jsonl_roundtrip(tmp_path: Path) -> 
 
     cmp = loaded.filter(precisions=["fp32"]).compare("A[fp32]", "B[fp32]")
     assert cmp.deterministic_winner == "A[fp32]"
-    assert cmp.delta == pytest.approx(100.0)
+    assert cmp.delta == pytest.approx(1.0)
+
+    # Legacy v2.1 JSONL without max_d keeps [0, 1] bracket closure.
+    legacy_path = tmp_path / "legacy_v21.jsonl"
+    legacy_header = {"__lightbench__": "2.1", "task_meta": {"t1": {"family": "f1", "tags": ["convex"]}}}
+    legacy_path.write_text(
+        json.dumps(legacy_header) + "\n" + json.dumps(_probe("A", "t1", "f1", "float32", 1.0, True).to_dict()) + "\n",
+        encoding="utf-8",
+    )
+    legacy = BenchmarkResult.load(legacy_path)
+    assert legacy.schema_version == "2.1"
+    s0 = legacy.cell_summaries()[0]
+    assert s0.lo == pytest.approx(1.0) and s0.hi == pytest.approx(1.0)
 
     by_hpo = loaded.aggregate(group_by="hpo", n_boot=0)
     assert {r.group for r in by_hpo} == {"tpe", "cmaes"}
@@ -266,6 +332,16 @@ def test_benchmark_audit_reliability_redundancy_and_flags() -> None:
         # t_sat: everyone solves 1.0 -> SATURATED + LOW_VAR.
         for c in ("A", "B", "C", "D"):
             probes.append(_p_seed(c, "t_sat", "f2", s, 1.0, True))
+        # t_ceil: 2/4 = 50% hit max_d -> triggers tightened CEILING_HEAVY (>= 40%).
+        probes.extend(
+            [
+                _p_seed("A", "t_ceil", "f2", s, 1.0, True),
+                _p_seed("B", "t_ceil", "f2", s, 1.0, True),
+                _p_seed("C", "t_ceil", "f2", s, 0.5, True),
+                _p_seed("C", "t_ceil", "f2", s, 0.5, False),
+                _p_seed("D", "t_ceil", "f2", s, 0.0, False),
+            ]
+        )
 
     # t_noisy: flipped rankings between seed 0 and seed 1 -> LOW_ICC.
     probes.extend(
@@ -281,16 +357,24 @@ def test_benchmark_audit_reliability_redundancy_and_flags() -> None:
         ]
     )
 
-    res = BenchmarkResult(probes)
+    meta = {
+        "t_good": {"family": "f1", "max_d": 1.0},
+        "t_dup": {"family": "f1", "max_d": 1.0},
+        "t_sat": {"family": "f2", "max_d": 1.0},
+        "t_ceil": {"family": "f2", "max_d": 1.0},
+        "t_noisy": {"family": "f2", "max_d": 1.0},
+    }
+    res = BenchmarkResult(probes, task_meta=meta)
     aud = res.audit(redundancy_threshold=0.90)
     by_task = {t.task: t for t in aud.tasks}
     assert by_task["t_good"].icc is not None and by_task["t_good"].icc > 0.95
     assert by_task["t_good"].flags == ()
     assert "SATURATED" in by_task["t_sat"].flags
     assert "LOW_VAR" in by_task["t_sat"].flags
+    assert "CEILING_HEAVY" in by_task["t_ceil"].flags
     assert "LOW_ICC" in by_task["t_noisy"].flags
     assert any({a, b} == {"t_good", "t_dup"} and r > 0.99 for a, b, r in aud.redundant_pairs)
     assert aud.effective_rank > 0.0
     assert aud.single_seed_rho is not None
     txt = aud.format_report(markdown=True)
-    assert "Suite Summary" in txt and "t_good" in txt and "LOW_ICC" in txt
+    assert "Suite Summary" in txt and "t_good" in txt and "LOW_ICC" in txt and "Cap%" in txt

@@ -195,6 +195,79 @@ def test_batch_size_scaling_effective_steps() -> None:
     assert rec.steps_budget == 32
     assert rec.steps_used <= 32
 
+    tpl2 = get_template("batch_size_scaling", 2.0, "cpu", torch.float32, seed=0)
+    assert tpl2.effective_steps(1024) == 1
+    rec2 = lightbench.evaluate_probe(
+        lightbench.resolve_optimizer("AdamW"),
+        tpl2,
+        steps=1024,
+        hpo=lightbench.FixedHPO({"lr": 0.05, "1mbeta1": 0.1, "1mbeta2": 0.01}),
+        check_every=32,
+        seed=0,
+    )
+    assert rec2.steps_budget == 1
+    assert rec2.steps_used == 1
+
+
+@pytest.mark.parametrize("task_name", TASKS)
+def test_all_tasks_asymptotics_d_gt_1_float32(task_name: str) -> None:
+    tpl = get_template(task_name, 1.5, "cpu", torch.float32, seed=0)
+    assert math.isfinite(tpl.init_metric) and tpl.init_metric > tpl.target_metric
+    assert tpl.difficulty == pytest.approx(1.5)
+    replicas = tpl.spawn_replicas(2)
+    state = tpl.new_state(2)
+    gen = torch.Generator(device="cpu").manual_seed(13)
+    batch = tpl.sample_batch(0, gen)
+    stacked = tuple(torch.stack([r[k] for r in replicas], dim=0) for k in range(len(replicas[0])))
+    losses = tpl.loss_batch(stacked, batch, 0, state)
+    assert torch.isfinite(losses).all(), f"{task_name} d=1.5: non-finite loss {losses}"
+    losses.sum().backward()
+    for r in replicas:
+        for p in r:
+            assert p.grad is not None and torch.isfinite(p.grad).all(), f"{task_name} d=1.5: non-finite grad"
+
+
+def test_specific_d_gt_1_invariants_and_fp16_overflow_guard() -> None:
+    mt15 = get_template("moving_target", 1.5, "cpu", torch.float32, seed=0)
+    mt20 = get_template("moving_target", 2.0, "cpu", torch.float32, seed=0)
+    assert mt15.omega < math.pi / 2.0 and mt15.amp > 1.0
+    assert mt20.omega < math.pi / 2.0 and mt20.amp > mt15.amp
+
+    sg20 = get_template("stale_gradients", 2.0, "cpu", torch.float32, seed=0)
+    st_sg = sg20.new_state(2, steps=1024)
+    assert st_sg.shared["frozen"] is True and st_sg.tensors["ring"].shape[1] == 1
+    reps = sg20.spawn_replicas(2)
+    stk = tuple(torch.stack([r[k] for r in reps], dim=0) for k in range(len(reps[0])))
+    l1 = sg20.loss_batch(stk, None, 0, st_sg).detach().clone()
+    l2 = sg20.loss_batch(stk, None, 0, st_sg).detach().clone()
+    assert torch.allclose(l1, l2)
+
+    ti15 = get_template("transformer_induction", 1.5, "cpu", torch.float32, seed=0)
+    assert ti15.vocab >= ti15.k_pairs + 2
+
+    cn20 = get_template("correlated_noise", 2.0, "cpu", torch.float32, seed=0)
+    assert float(cn20.new_state(2).shared["xi"].norm().item()) > 0.0
+
+    rb15 = get_template("rosenbrock", 1.5, "cpu", torch.float32, seed=0)
+    assert rb15.dim == 16 and rb15.b < 1e6 and hasattr(rb15, "q")
+
+    sc15 = get_template("sharp_constraint", 1.5, "cpu", torch.float32, seed=0)
+    assert sc15.lam < 1e6 and float(sc15.c.min().item()) < float(sc15.c.max().item())
+
+    # Extreme d > 1 in fp16 cleanly returns solved=False rather than crashing.
+    is_fp16 = get_template("init_scale", 4.0, "cpu", torch.float16, seed=0)
+    assert not math.isfinite(is_fp16.init_metric) or any(not torch.isfinite(p).all() for p in is_fp16.init_params)
+    rec = lightbench.evaluate_probe(
+        lightbench.resolve_optimizer("AdamW"),
+        is_fp16,
+        steps=32,
+        hpo=lightbench.FixedHPO({"lr": 0.05, "1mbeta1": 0.1, "1mbeta2": 0.01}),
+        precision="float16",
+        check_every=16,
+        seed=0,
+    )
+    assert rec.solved is False and math.isinf(rec.best_metric)
+
 
 def test_cuda_all_tasks_precisions_modifiers_and_multi_gpu() -> None:
     if not torch.cuda.is_available():

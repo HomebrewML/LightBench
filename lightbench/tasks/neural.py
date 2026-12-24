@@ -22,6 +22,7 @@ class DeepChain(Task):
         default_steps=1536,
         cost_hint=3.0,
         stochastic=True,
+        max_d=4.0,
     )
 
     @classmethod
@@ -84,19 +85,20 @@ class XorMemory(Task):
     meta = TaskMeta(
         name="xor_memory",
         family="neural",
-        summary="Batched pure-PyTorch GRU solving selective 2-spot XOR over length 4 to 20.",
+        summary="Batched pure-PyTorch GRU solving selective 2-spot XOR over length 4 to 64 (exponential).",
         tags=frozenset({"non_convex", "stochastic", "neural", "matrix", "sequence"}),
         default_steps=1024,
         cost_hint=5.0,
         stochastic=True,
+        max_d=1.5,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"T={round(4.0 + 16.0 * d)}"
+        return f"T={round(4.0 * (2.0 ** (4.0 * d)))}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
-        self.length = round(4.0 + 16.0 * difficulty)
+        self.length = round(4.0 * (2.0 ** (4.0 * difficulty)))
         self.hidden, self.batch_size = 16, 32
         gen = make_cpu_generator(seed, salt=61)
         scale_in, scale_hh = 1.0 / math.sqrt(2.0), 1.0 / math.sqrt(self.hidden)
@@ -169,25 +171,26 @@ class AttentionRecall(Task):
     meta = TaskMeta(
         name="attention_recall",
         family="neural",
-        summary="Batched 1-layer RMSNorm+Attention associative recall (K=4 to 32 pairs, rotated key anisotropy).",
+        summary="Batched 1-layer RMSNorm+Attention associative recall (K=4 to 64 pairs, rotated key anisotropy κ=1..1000).",
         tags=frozenset({"non_convex", "stochastic", "neural", "matrix", "attention"}),
         default_steps=1024,
         cost_hint=2.5,
         stochastic=True,
+        max_d=1.5,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"K={round(4.0 + 28.0 * d)},κ=1e{1.5 * d:.1f}"
+        return f"K={round(4.0 * (2.0 ** (4.0 * d)))},κ=1e{3.0 * d:.1f}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
-        self.k_pairs = round(4.0 + 28.0 * difficulty)
+        self.k_pairs = round(4.0 * (2.0 ** (4.0 * difficulty)))
         self.dim, self.batch_size = 16, 32
         self.in_dim = 2 * self.dim
         self.inv_sqrt_d = 1.0 / math.sqrt(self.dim)
         gen = make_cpu_generator(seed, salt=64)
         q_key, _ = torch.linalg.qr(torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64))
-        key_eigs = torch.logspace(0.0, -1.5 * difficulty, self.dim, dtype=torch.float64)
+        key_eigs = torch.logspace(0.0, -3.0 * difficulty, self.dim, dtype=torch.float64)
         self.key_transform = (q_key @ torch.diag(key_eigs) @ q_key.T).to(dtype=torch.float32)
         s_in = 1.0 / math.sqrt(self.in_dim)
         s_d = 1.0 / math.sqrt(self.dim)
@@ -245,6 +248,7 @@ class ContinualPlasticity(Task):
         cost_hint=3.0,
         stagnation_pruning=False,
         stochastic=True,
+        max_d=4.0,
     )
 
     @classmethod
@@ -337,22 +341,23 @@ class TransformerInduction(Task):
     meta = TaskMeta(
         name="transformer_induction",
         family="neural",
-        summary="2-layer Pre-Norm Causal Transformer (RMSNorm+MHA+SwiGLU) solving fixed-query induction over K=2..8 pairs.",
+        summary="2-layer Pre-Norm Causal Transformer (RMSNorm+MHA+SwiGLU) solving fixed-query induction (K=2..12+, dynamic vocab).",
         tags=frozenset({"non_convex", "stochastic", "neural", "matrix", "attention", "transformer"}),
         default_steps=1024,
         cost_hint=3.5,
         stochastic=True,
+        max_d=1.5,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        k = round(2.0 + 6.0 * d)
-        return f"K={k},T={2 * k + 3}"
+        k = round(2.0 + 10.0 * d)
+        return f"K={k},V={max(12, k + 2)},T={2 * k + 3}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
-        self.k_pairs = round(2.0 + 6.0 * difficulty)
+        self.k_pairs = round(2.0 + 10.0 * difficulty)
         self.q_num = 2
-        self.vocab = 10
+        self.vocab = max(12, self.k_pairs + 2)
         self.seq_len = 2 * self.k_pairs + 2 * self.q_num - 1
         self.d_model, self.n_heads, self.d_ff = 24, 2, 32
         self.head_dim = self.d_model // self.n_heads
@@ -456,6 +461,7 @@ class ZipfTransformer(Task):
         default_steps=1024,
         cost_hint=3.0,
         stochastic=True,
+        max_d=4.0,
     )
 
     @classmethod

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import math
 from collections import defaultdict
 from pathlib import Path
+
+import torch
 
 from lightbench.runner import RunConfig, grid, run
 from lightbench.scoring import BenchmarkResult
@@ -64,7 +68,7 @@ def test_dominance_pruning_stops_weak_optimizer() -> None:
 
 def test_monotone_bisection_invariant() -> None:
     tasks = suite(tasks=["ill_conditioned", "rosenbrock"])
-    thresholds = {"SGD": {"ill_conditioned": 0.37, "rosenbrock": 0.63}}
+    thresholds = {"SGD": {"ill_conditioned": 0.37, "rosenbrock": 2.4}}
     calls: list[tuple[str, str, float]] = []
     res = run(
         ["SGD"],
@@ -77,7 +81,7 @@ def test_monotone_bisection_invariant() -> None:
         by_task[p.task].append(p)
     for tname, plist in by_task.items():
         pass_max = -1.0
-        fail_min = 2.0
+        fail_min = math.inf
         for p in plist:
             assert pass_max < p.difficulty < fail_min, (
                 f"{tname}: violated bracket ({pass_max}, {fail_min}) with {p.difficulty}"
@@ -86,6 +90,73 @@ def test_monotone_bisection_invariant() -> None:
                 pass_max = max(pass_max, p.difficulty)
             else:
                 fail_min = min(fail_min, p.difficulty)
+
+
+def test_unbounded_exponential_bracketing_and_max_d_guard(tmp_path: Path) -> None:
+    tasks = suite(tasks=["ill_conditioned"])
+    max_d = tasks.tasks[0].meta.max_d
+    assert max_d == 4.0
+    thresholds = {
+        "AdamW": {"ill_conditioned": 2.4},
+        "hb:Lion": {"ill_conditioned": math.inf},
+        "SGD": {"ill_conditioned": 0.2},
+    }
+    # 1. Full mode: AdamW brackets 2.4 via powers of 2 and stops at relative tolerance; hb:Lion caps at max_d.
+    calls_full: list[tuple[str, str, float]] = []
+    res_full = run(
+        ["AdamW", "hb:Lion"],
+        tasks=tasks,
+        config=RunConfig(mode="full", tol=0.05, max_eval_width=0.04, verbose=False),
+        probe_fn=_synthetic_probe_fn(thresholds, calls_full),
+    )
+    adam_ds = [d for c, _t, d in calls_full if c == "AdamW"]
+    assert adam_ds[:4] == [0.5, 1.0, 2.0, 4.0]
+    summaries = {s.candidate: s for s in res_full.cell_summaries()}
+    assert summaries["AdamW"].lo <= 2.4 <= summaries["AdamW"].hi
+    assert (summaries["AdamW"].hi - summaries["AdamW"].lo) <= 0.05 * max(1.0, summaries["AdamW"].lo)
+    assert summaries["hb:Lion"].lo == max_d and summaries["hb:Lion"].hi == max_d
+    assert res_full.statuses["AdamW"] == "settled"
+    assert res_full.statuses["hb:Lion"] == "settled"
+
+    # 2. Rank mode: weaker bounded candidates prune cleanly once leader climbs past them.
+    calls: list[tuple[str, str, float]] = []
+    res = run(
+        ["AdamW", "hb:Lion", "SGD"],
+        tasks=tasks,
+        config=RunConfig(mode="rank", tol=0.05, max_eval_width=0.04, verbose=False),
+        probe_fn=_synthetic_probe_fn(thresholds, calls),
+    )
+    assert res.statuses["SGD"] == "pruned_separated"
+    assert res.statuses["AdamW"] == "pruned_separated"
+    assert res.statuses["hb:Lion"] == "settled"
+
+    # Legacy v2.1 cache file is ignored rather than silently polluting a v2.2 run.
+    legacy = tmp_path / "old_v21.jsonl"
+    old_p = _synthetic_probe_fn({"SGD": {"ill_conditioned": 0.9}}, [])(
+        grid(["SGD"])[0],
+        tasks.tasks[0].build_template(0.9, torch.device("cpu"), torch.float32, 0),
+        steps=100,
+        hpo=None,
+        warm_starts=(),
+        weight_decay=0.0,
+        seed=0,
+    )
+    legacy.write_text(
+        json.dumps({"__lightbench__": "2.1", "task_meta": {"ill_conditioned": {"family": "conditioning"}}})
+        + "\n"
+        + json.dumps(old_p.to_dict())
+        + "\n",
+        encoding="utf-8",
+    )
+    calls_fresh: list[tuple[str, str, float]] = []
+    run(
+        ["SGD"],
+        tasks=tasks,
+        config=RunConfig(mode="full", tol=0.2, cache_path=legacy, verbose=False),
+        probe_fn=_synthetic_probe_fn({"SGD": {"ill_conditioned": 0.2}}, calls_fresh),
+    )
+    assert len(calls_fresh) > 0
+    assert BenchmarkResult.load(legacy).schema_version == "2.2"
 
 
 def test_non_monotone_inversion_terminates_without_loop() -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 import multiprocessing as mp
 import statistics
 import time
@@ -35,10 +36,10 @@ class RunConfig:
     mode: str = "rank"  # "rank" | "best" | "full"
     top_k: int = 1
     tol: float = 0.05
-    max_eval_width: float = 0.04  # on 0..1 scale (4.0 points on 0..100)
+    max_eval_width: float = 0.04  # relative raw-d width: (hi - lo) <= max_eval_width * max(1, lo)
     max_cell_probes: int = 12
     weight_by: str = "family"
-    agg: str = "mean"
+    agg: str = "geomean"
     p: float = 0.5
     seeds: int = 1
     step_scale: float = 1.0
@@ -182,30 +183,23 @@ def grid(
     return out
 
 
-def next_difficulty(lo: float, hi: float, probes: Sequence[ProbeRecord]) -> float | None:
-    """Choose the next unseen continuous difficulty in ``[lo, hi]``, avoiding repeats on inversions."""
+def next_difficulty(lo: float, hi: float, probes: Sequence[ProbeRecord], *, max_d: float | None = None) -> float | None:
+    """Choose the next unseen continuous difficulty in ``[0, max_d]`` with exponential upper bracketing."""
     seen = {round(p.difficulty, 6) for p in probes}
     last_probe = probes[-1] if probes else None
-    if last_probe is None and lo <= 0.0 and hi >= 1.0:
-        return 0.5
-    if (
-        lo <= 0.0
-        and hi <= 0.25
-        and last_probe is not None
-        and not last_probe.solved
-        and last_probe.progress < 0.05
-        and 0.0 not in seen
-    ):
+    if last_probe is None:
+        return min(0.5, max_d) if max_d is not None else 0.5
+    if not math.isfinite(hi):
+        if max_d is not None and lo >= max_d - 1e-9:
+            return None
+        cand = max(1.0, lo * 2.0)
+        if max_d is not None:
+            cand = min(cand, max_d)
+        if round(cand, 6) in seen:
+            return None
+        return cand
+    if lo <= 0.0 and hi <= 0.25 and not last_probe.solved and last_probe.progress < 0.05 and 0.0 not in seen:
         return 0.0
-    if (
-        hi >= 1.0
-        and lo >= 0.75
-        and last_probe is not None
-        and last_probe.solved
-        and last_probe.steps_used <= 0.25 * max(last_probe.steps_budget, 1)
-        and 1.0 not in seen
-    ):
-        return 1.0
     mid = round(0.5 * (lo + hi), 6)
     if mid in seen:
         return None
@@ -236,24 +230,24 @@ def _cell_weights(expected_cells: Sequence[CellKey], task_map: dict[str, Task], 
 
 def _update_statuses(
     cand_names: Sequence[str],
-    brackets_100: dict[str, tuple[float, float, float]],
+    brackets: dict[str, tuple[float, float, float]],
     active_refinable: dict[str, bool],
     statuses: dict[str, str],
     cfg: RunConfig,
 ) -> bool:
-    """Update settled / pruned statuses using exact deterministic evaluation intervals."""
+    """Update settled / pruned statuses using exact deterministic evaluation intervals in raw ``d``."""
     before = dict(statuses)
-    max_width_100 = cfg.max_eval_width * 100.0
     for name in cand_names:
         if statuses[name] != "active":
             continue
-        lo, _mid, hi = brackets_100[name]
-        if (hi - lo) <= max_width_100 or not active_refinable[name]:
+        lo, _mid, hi = brackets[name]
+        settled_width = (cfg.mode != "full") and math.isfinite(hi) and (hi - lo) <= cfg.max_eval_width * max(1.0, lo)
+        if settled_width or not active_refinable[name]:
             statuses[name] = "settled"
 
     if cfg.mode != "full" and len(cand_names) >= 2:
-        lows = {n: brackets_100[n][0] for n in cand_names}
-        highs = {n: brackets_100[n][2] for n in cand_names}
+        lows = {n: brackets[n][0] for n in cand_names}
+        highs = {n: brackets[n][2] for n in cand_names}
         if cfg.mode == "best":
             k = max(1, min(cfg.top_k, len(cand_names)))
             l_k = sorted(lows.values(), reverse=True)[k - 1]
@@ -482,14 +476,20 @@ def run(
     wrote_header = False
     if cache_path is not None and cache_path.exists():
         loaded = BenchmarkResult.load(cache_path)
-        for p in loaded.probes:
-            key = (p.candidate, p.task, p.seed)
-            if key in expected_set and abs(p.weight_decay - cfg.weight_decay) <= 1e-12:
-                probes.append(p)
-                cell_probes[key].append(p)
-        wrote_header = True
-        if cfg.verbose and probes:
-            print(f"[lightbench] Reused {len(probes)} cached probes from {cache_path}")
+        if loaded.schema_version >= "2.2":
+            for p in loaded.probes:
+                key = (p.candidate, p.task, p.seed)
+                if key in expected_set and abs(p.weight_decay - cfg.weight_decay) <= 1e-12:
+                    probes.append(p)
+                    cell_probes[key].append(p)
+            wrote_header = True
+            if cfg.verbose and probes:
+                print(f"[lightbench] Reused {len(probes)} cached probes from {cache_path}")
+        elif cfg.verbose:
+            print(
+                f"[lightbench] Ignoring incompatible cache schema v{loaded.schema_version} "
+                f"in {cache_path} (expected >= 2.2); starting fresh."
+            )
 
     cell_w = _cell_weights(expected_cells, task_map, cfg.weight_by)
     by_cand_cells: dict[str, list[CellKey]] = defaultdict(list)
@@ -509,7 +509,7 @@ def run(
     t_start = time.perf_counter()
     new_probes = 0
     header = {
-        "__lightbench__": "2.1",
+        "__lightbench__": "2.2",
         "expected_cells": [list(c) for c in expected_cells],
         "candidate_axes": candidate_axes,
         "task_meta": task_meta,
@@ -583,10 +583,10 @@ def run(
         with _cpu_single_thread(dev):
             while True:
                 brackets_cell: dict[CellKey, tuple[float, float, float]] = {
-                    c: cell_bracket(cell_probes[c]) for c in expected_cells
+                    c: cell_bracket(cell_probes[c], max_d=task_map[c[1]].meta.max_d) for c in expected_cells
                 }
                 result_view = BenchmarkResult(probes, expected_cells, task_meta, statuses, candidate_axes)
-                brackets_100 = result_view.eval_brackets(weight_by=cfg.weight_by, agg=cfg.agg, p=cfg.p)
+                brackets = result_view.eval_brackets(weight_by=cfg.weight_by, agg=cfg.agg, p=cfg.p)
 
                 next_d_map: dict[CellKey, float] = {}
                 refinable: dict[str, list[CellKey]] = {}
@@ -596,9 +596,10 @@ def run(
                     for c in by_cand_cells[name]:
                         lo, hi, _pt = brackets_cell[c]
                         plist = cell_probes[c]
-                        if (hi - lo) <= cfg.tol or len(plist) >= cfg.max_cell_probes:
+                        settled_cell = math.isfinite(hi) and (hi - lo) <= cfg.tol * max(1.0, lo)
+                        if settled_cell or len(plist) >= cfg.max_cell_probes:
                             continue
-                        d_next = next_difficulty(lo, hi, plist)
+                        d_next = next_difficulty(lo, hi, plist, max_d=task_map[c[1]].meta.max_d)
                         if d_next is None:
                             continue
                         next_d_map[c] = d_next
@@ -606,20 +607,20 @@ def run(
                     refinable[name] = cells_c
                     active_refinable[name] = bool(cells_c) or any(c[0] == name for c in in_flight_cells)
 
-                changed = _update_statuses(cand_names, brackets_100, active_refinable, statuses, cfg)
+                changed = _update_statuses(cand_names, brackets, active_refinable, statuses, cfg)
                 if changed and cache_path is not None and wrote_header:
                     _append_status(cache_path, statuses)
 
                 timed_out = cfg.timeout_seconds is not None and (time.perf_counter() - t_start) >= cfg.timeout_seconds
                 hit_cap = cfg.max_probes is not None and (new_probes + len(in_flight)) >= cfg.max_probes
 
-                # Build prioritized dispatchable queue (excluding already in-flight cells).
-                ready_candidates: list[tuple[float, CellKey]] = []
-                lows = {n: brackets_100[n][0] for n in cand_names}
-                highs = {n: brackets_100[n][2] for n in cand_names}
+                # Build 2-tier prioritized dispatchable queue: bracket unbracketed (hi=inf) cells first.
+                ready_candidates: list[tuple[tuple[int, float], CellKey]] = []
+                lows = {n: brackets[n][0] for n in cand_names}
+                highs = {n: brackets[n][2] for n in cand_names}
                 active_cands = [n for n in cand_names if statuses[n] == "active" and refinable[n]]
                 if active_cands and not timed_out and not hit_cap:
-                    leader = max(active_cands, key=lambda n: (highs[n], lows[n]))
+                    leader = max(active_cands, key=lambda n: (lows[n], highs[n]))
                     for n in active_cands:
                         ov = sum(
                             1
@@ -635,9 +636,13 @@ def run(
                             if c in in_flight_cells or not _cell_ready(c):
                                 continue
                             lo, hi, _pt = brackets_cell[c]
-                            gain = cell_w[c] * (hi - lo) * 0.5
-                            priority = urgency * gain / _effective_cost(c[1])
-                            ready_candidates.append((priority, c))
+                            if not math.isfinite(hi):
+                                prio = (1, urgency * cell_w[c] / _effective_cost(c[1]))
+                            else:
+                                span = (math.log1p(hi) - math.log1p(lo)) if cfg.agg == "geomean" else (hi - lo)
+                                gain = cell_w[c] * span * 0.5
+                                prio = (0, urgency * gain / _effective_cost(c[1]))
+                            ready_candidates.append((prio, c))
 
                 ready_candidates.sort(key=lambda item: item[0], reverse=True)
 

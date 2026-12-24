@@ -99,7 +99,7 @@ class BenchmarkAudit:
             "SNR",
             "ICC",
             "SeedRho",
-            "Ceil%",
+            "Cap%",
             "Flr%",
             "Inv%",
             "Sec/cell",
@@ -111,9 +111,9 @@ class BenchmarkAudit:
                 [
                     t.task,
                     t.family,
-                    f"{t.mean:5.1f}",
-                    f"{t.opt_sd:5.1f}",
-                    f"{t.seed_sd:5.2f}" if t.n_seeds >= 2 else "-",
+                    f"{t.mean:5.2f}",
+                    f"{t.opt_sd:5.2f}",
+                    f"{t.seed_sd:5.3f}" if t.n_seeds >= 2 else "-",
                     f"{t.snr:4.1f}" if t.n_seeds >= 2 else "-",
                     f"{t.icc:5.2f}" if t.icc is not None else "-",
                     f"{t.seed_rho:6.3f}" if t.seed_rho is not None else "-",
@@ -149,7 +149,9 @@ class BenchmarkAudit:
         return "\n".join(parts)
 
 
-def audit_result(result: BenchmarkResult, *, redundancy_threshold: float = 0.90) -> BenchmarkAudit:
+def audit_result(
+    result: BenchmarkResult, *, redundancy_threshold: float = 0.90, agg: str = "geomean"
+) -> BenchmarkAudit:
     """Compute principled reliability, discrimination, saturation, redundancy, and effective-rank metrics."""
     from lightbench.scoring import BenchmarkResult as _BR
 
@@ -168,6 +170,8 @@ def audit_result(result: BenchmarkResult, *, redundancy_threshold: float = 0.90)
 
     for t in tasks:
         fam = str(result.task_meta.get(t, {}).get("family", "unknown"))
+        task_max_d = result._task_max_d(t)
+        cap_ref = task_max_d if task_max_d is not None else 1.0
         mat = np.full((n_c, n_s), np.nan, dtype=np.float64)
         inv_cnt = 0
         cell_cnt = 0
@@ -178,8 +182,8 @@ def audit_result(result: BenchmarkResult, *, redundancy_threshold: float = 0.90)
                     continue
                 cell_cnt += 1
                 plist = by_cell.get((c, t, s), [])
-                _lo, _hi, pt = cell_bracket(plist)
-                mat[i, j] = pt * 100.0
+                _lo, _hi, pt = cell_bracket(plist, max_d=task_max_d)
+                mat[i, j] = pt
                 wall_sum += sum(x.wall_seconds for x in plist)
                 passes = [x.difficulty for x in plist if x.solved]
                 fails = [x.difficulty for x in plist if not x.solved]
@@ -214,21 +218,21 @@ def audit_result(result: BenchmarkResult, *, redundancy_threshold: float = 0.90)
             icc = float((ms_between - seed_var_within) / denom) if denom > 1e-12 else 0.0
             rhos = [spearman_rho(sub[:, a], sub[:, b]) for a in range(n_s) for b in range(a + 1, n_s)]
             seed_rho = float(np.mean(rhos)) if rhos else 0.0
-            snr = opt_sd / max(seed_sd, 0.5)
+            snr = opt_sd / max(seed_sd, 0.005)
 
-        ceil_frac = float(np.mean(finite_means >= 95.0)) if n_vc > 0 else 0.0
-        floor_frac = float(np.mean(finite_means <= 5.0)) if n_vc > 0 else 0.0
+        ceil_frac = float(np.mean(finite_means >= 0.95 * cap_ref)) if (n_vc > 0 and task_max_d is not None) else 0.0
+        floor_frac = float(np.mean(finite_means <= 0.05)) if n_vc > 0 else 0.0
         inv_rate = inv_cnt / max(1, cell_cnt)
         mean_wall = wall_sum / max(1, cell_cnt)
 
         flags: list[str] = []
-        if max_s < 15.0:
+        if max_s < 0.15:
             flags.append("DEAD")
-        if min_s > 85.0:
+        if task_max_d is not None and min_s > 0.85 * task_max_d:
             flags.append("SATURATED")
-        elif n_vc >= 4 and ceil_frac >= 0.75:
+        elif task_max_d is not None and n_vc >= 4 and ceil_frac >= 0.40:
             flags.append("CEILING_HEAVY")
-        if n_vc >= 2 and opt_sd < 5.0:
+        if n_vc >= 2 and opt_sd < 0.05:
             flags.append("LOW_VAR")
         if icc is not None and icc < 0.50:
             flags.append("LOW_ICC")
@@ -290,14 +294,21 @@ def audit_result(result: BenchmarkResult, *, redundancy_threshold: float = 0.90)
 
     single_seed_rho: float | None = None
     if n_s >= 2 and n_c >= 2:
-        gt = {r.candidate: r.score for r in result.aggregate(group_by="none", weight_by="family", n_boot=0)}
+        gt = {r.candidate: r.score for r in result.aggregate(group_by="none", weight_by="family", agg=agg, n_boot=0)}
         gt_vec = [gt[c] for c in cands]
         s_rhos: list[float] = []
         for s in seeds:
             s_probes = [p for p in result.probes if p.seed == s]
             s_cells = [c for c in result.expected_cells if c[2] == s]
-            r_s = _BR(s_probes, s_cells, result.task_meta, result.statuses, result.candidate_axes)
-            sc = {r.candidate: r.score for r in r_s.aggregate(group_by="none", weight_by="family", n_boot=0)}
+            r_s = _BR(
+                s_probes,
+                s_cells,
+                result.task_meta,
+                result.statuses,
+                result.candidate_axes,
+                schema_version=result.schema_version,
+            )
+            sc = {r.candidate: r.score for r in r_s.aggregate(group_by="none", weight_by="family", agg=agg, n_boot=0)}
             s_rhos.append(spearman_rho(gt_vec, [sc[c] for c in cands]))
         single_seed_rho = float(np.mean(s_rhos))
 
