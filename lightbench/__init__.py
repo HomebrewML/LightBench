@@ -1,9 +1,16 @@
-"""LightBench 2.0: minimal, general capability benchmark for optimizers and adjacent axes."""
+"""LightBench 2.2: minimal, general capability benchmark for optimizers and adjacent axes."""
 
 import os
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
 
 # HeavyBall 4.0 invokes torch.compile/inductor on tiny models unless disabled; eager is far faster here.
 os.environ.setdefault("TORCHDYNAMO_DISABLE", "1")
+
+try:
+    __version__ = _pkg_version("lightbench")
+except PackageNotFoundError:
+    __version__ = "2.2.0"
 
 from lightbench.audit import BenchmarkAudit, TaskAudit, audit_result  # noqa: E402
 from lightbench.hpo import (  # noqa: E402
@@ -101,6 +108,7 @@ __all__ = [
     "TrialEvaluator",
     "TrialResult",
     "ZoomedSHAHPO",
+    "__version__",
     "audit_result",
     "available",
     "available_clips",

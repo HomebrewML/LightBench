@@ -6,9 +6,17 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
+import lightbench
 from lightbench.cli import app
 
 runner = CliRunner()
+
+
+def test_cli_version() -> None:
+    assert lightbench.__version__ == "2.2.0"
+    res = runner.invoke(app, ["--version"])
+    assert res.exit_code == 0, res.stdout
+    assert "2.2.0" in res.stdout
 
 
 def test_cli_tasks_and_precisions() -> None:
@@ -148,6 +156,10 @@ def test_cli_run_and_report_multi_axis(tmp_path: Path) -> None:
         ],
     )
     assert res_lr.exit_code == 0, res_lr.stdout
-    aud = runner.invoke(app, ["audit", str(out_lr), "--markdown"])
+    aud = runner.invoke(app, ["audit", str(out_lr), "--agg", "mean", "--markdown"])
     assert aud.exit_code == 0, aud.stdout
     assert "ill_conditioned" in aud.stdout and "Suite Summary" in aud.stdout
+
+    rep_pm = runner.invoke(app, ["report", str(out_lr), "--agg", "pmean", "--p", "0.5"])
+    assert rep_pm.exit_code == 0, rep_pm.stdout
+    assert "AdamW" in rep_pm.stdout

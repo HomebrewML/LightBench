@@ -7,7 +7,7 @@ LightBench 2.2 is built on four composable primitives:
 1. **`Task`** — an unbounded continuous difficulty curve `d ∈ [0, ∞)` (raw `d`, no `100×` percentage scale) calibrated so `d = 0 -> 1` spans a principled baseline capability unit while `d > 1` continues scaling monotonically up to a per-task physical safety guard `TaskMeta.max_d`, with exact finite minimizers, batched replica execution, held-out stochastic confirmation (`confirm_stochastic=True`), and multi-dtype support (`float64`, `float32`, `bfloat16`, `float16`).
 2. **`Candidate = OptimizerSpec × HPO × PrecisionSpec × ScheduleSpec × ClipSpec × EMASpec`** — decouples the optimizer (including state `storage`/ECC and optional `--tune-wd`), hyperparameter search algorithm, numeric/quantization format, LR schedule, gradient clipping, and weight averaging so any axis can be swept cleanly at fixed settings, step budget, or wall-time cap (`--max-trial-seconds`).
 3. **`Runner`** — global-efficiency adaptive bracketing across `(candidate, task, seed)` cells using powers-of-2 exponential expansion (`0.5 -> 1 -> 2 -> 4 -> ...`) and relative bisection stopping `(hi - lo) <= tol * max(1.0, lo)`, 2-tier priority dispatch (bracketing unbracketed cells before refining bounded ones), `ProcessPoolExecutor(spawn)` dynamic `FIRST_COMPLETED` scheduling (CPU and multi-GPU `cuda:{i}` dispatch), dominance pruning (`rank` / `best` / `full`), `TransferHPO` dependency gating, and resumable JSONL v2.2 caching (reads v2.0/v2.1/v2.2 logs; ignores incompatible `< 2.2` caches on resume).
-4. **`BenchmarkResult`** — aggregates raw `d` with the **shifted geometric mean** by default (`agg="geomean"` = `exp(Σ w_i ln(1 + d_i)) - 1`, preserving IIA, exact interval propagation, bounded derivative at `d = 0`, and `O(ln d)` outlier resistance; `agg="mean"` and unclipped `agg="pmean"` remain selectable), separates deterministic *evaluation uncertainty* (`Eval [lo, hi]`) from *task-sampling uncertainty* (`95% CI [lo, hi]`, paired bootstrap), tracks hyperparameter basin width (`HP%`), provides tie-symmetric pairwise comparisons (`P(A>B) + P(B>A) = 1`) and post-hoc filtering/grouping across every axis, and includes first-class **self-auditing** (`result.audit()` / `lightbench audit`) for per-task reliability (`ICC`, `SeedSD`, `SNR`), `Cap%` vs `0.95 * max_d`, inversion rate, task redundancy, and effective rank.
+4. **`BenchmarkResult`** — aggregates raw `d` with the **shifted geometric mean** by default (`agg="geomean"` = `exp(Σ w_i ln(1 + d_i)) - 1`, preserving IIA, exact interval propagation, bounded derivative at `d = 0`, and `O(ln d)` outlier resistance; `agg="mean"` and unclipped `agg="pmean"` with `--p` remain selectable), separates deterministic *evaluation uncertainty* (`Eval [lo, hi]`) from *task-sampling uncertainty* (`95% CI [lo, hi]`, paired bootstrap), tracks hyperparameter basin width (`HP%`), provides tie-symmetric pairwise comparisons (`P(A>B) + P(B>A) = 1`) and post-hoc filtering/grouping across every axis, and includes first-class **self-auditing** (`result.audit()` / `lightbench audit --agg ...`) for per-task reliability (`ICC`, `SeedSD`, `SNR`), `Cap%` vs `0.95 * max_d`, inversion rate, task redundancy, and effective rank.
 
 ## Installation
 
@@ -15,15 +15,16 @@ LightBench 2.2 is built on four composable primitives:
 pip install -e .
 pip install -e ".[heavyball]"   # HeavyBall 4.0 optimizers, state storage & ECC
 pip install -e ".[optuna]"      # Optuna TPE, CMA-ES, and GP HPO samplers
-pip install -e ".[dev]"         # pytest and ruff
+pip install -e ".[dev]"         # pytest, ruff, build, and twine
 ```
 
-Core dependencies: `torch>=2.2`, `numpy>=1.26`, `typer>=0.12`. Zero dataset downloads. Runs on CPU and CUDA across `float64`, `float32`, `bfloat16`, and `float16`. `lightbench` sets `TORCHDYNAMO_DISABLE=1` before importing PyTorch/HeavyBall so eager execution avoids inductor compilation overhead on compact tasks.
+Core dependencies: `torch>=2.2`, `numpy>=1.26`, `typer>=0.12`. Zero dataset downloads. Runs on CPU and CUDA across `float64`, `float32`, `bfloat16`, and `float16`. Ships with PEP 561 typing (`py.typed`), `lightbench.__version__`, `lightbench --version`, [LICENSE](LICENSE), and [CHANGELOG.md](CHANGELOG.md). `lightbench` sets `TORCHDYNAMO_DISABLE=1` before importing PyTorch/HeavyBall so eager execution avoids inductor compilation overhead on compact tasks.
 
 ## Quick Start (CLI)
 
 ```bash
-# Inspect all 25 tasks (d=0 -> d=1 ranges and max_d), 17 precision presets, 7 schedules, and 10 stabilizers
+# Check version and inspect all 25 tasks, 17 precision presets, 7 schedules, and 10 stabilizers
+lightbench --version
 lightbench tasks
 lightbench precisions
 lightbench schedules
@@ -73,8 +74,8 @@ lightbench run \
 
 # Slice, group, compare, and self-audit saved JSONL logs (v2.0 / v2.1 / v2.2) without re-running
 lightbench report opts.jsonl --group-by family --agg geomean --markdown
-lightbench report opts.jsonl --compare hb:SOAP,AdamW --agg geomean
-lightbench audit opts.jsonl --markdown
+lightbench report opts.jsonl --compare hb:SOAP,AdamW --agg pmean --p 0.5
+lightbench audit opts.jsonl --agg geomean --markdown
 lightbench report prec.jsonl --group-by precision --matrix
 lightbench report sched.jsonl --group-by schedule --matrix
 lightbench report mods.jsonl --group-by clip --matrix
@@ -85,6 +86,7 @@ lightbench report mods.jsonl --group-by clip --matrix
 ```python
 import lightbench
 
+print(lightbench.__version__)
 tasks = lightbench.suite(families=["conditioning", "geometry", "neural"])
 
 # Build any Cartesian product over optimizers × HPOs × precisions × storages × schedules × clips × EMAs
@@ -113,7 +115,7 @@ result = lightbench.run(
 )
 
 print(result.format_table(result.aggregate(group_by="schedule", agg="geomean"), markdown=True))
-print(result.audit().format_report(markdown=True))
+print(result.audit(agg="geomean").format_report(markdown=True))
 print(
     result.filter(optimizers=["AdamW"], clips=["none"], emas=["none"]).compare(
         "AdamW[amp_bf16,clip:none,ema:none]@wsd/zoom_sha",
@@ -164,7 +166,7 @@ All 25 tasks support `float64`, `float32`, `bfloat16`, and `float16` with finite
 
 - **Unbounded raw `d` & shifted geometric mean (`agg="geomean"`)**:
   - `geomean` = `exp(Σ w_i ln(1 + d_i)) - 1` (default) satisfies Independence of Irrelevant Alternatives (IIA), exact `[lo, hi]` interval propagation, bounded slope `1` at `d = 0`, and `O(ln d)` outlier damping so extreme axis-aligned breakthroughs (e.g. `hb:Lion` reaching `d = 3.46` on diagonal `ill_conditioned` and `d = 3.33` on `layer_scale`) stay visible in their family score without inflating unrelated ranks.
-  - `mean` (arithmetic) and unclipped `pmean` (`p = 0.5` default) remain available via `--agg` / `RunConfig(agg=...)`.
+  - `mean` (arithmetic) and unclipped `pmean` (`--p`, default `0.5`) remain available via `--agg` / `RunConfig(agg=..., p=...)`.
 - **17 precision presets** (`lightbench precisions`): native `float64`/`float32`/`bfloat16`/`float16`; mixed-precision `amp_bf16`/`amp_fp16`; bit-level unbiased stochastic rounding `bf16_sr`/`fp16_sr`; simulated OCP FP8 and uniform INT8/INT4 quantizers (`grad_fp8_e4m3`, `grad_fp8_e5m2`, `grad_int8[_sr]`, `grad_int4[_sr]`, `weight_fp8_e4m3`, `weight_int8`, `weight_int4`).
 - **7 LR schedule presets** (`lightbench schedules`): `constant`, `warmup_constant`, `cosine`, `cosine_zero`, `wsd` (5% warmup, 75% stable, 20% linear decay), `linear`, and `inv_sqrt`.
 - **Gradient clipping & weight averaging presets** (`lightbench modifiers`):
@@ -174,7 +176,7 @@ All 25 tasks support `float64`, `float32`, `bfloat16`, and `float16` with finite
   - **Held-out stochastic confirmation** (`--confirm-stochastic`, on by default): passing stochastic configs are re-run on an unseen seed (`seed + 100_003`) to reject winner's-curse lucky draws before marking a difficulty solved.
   - **Basin-width tracking (`HP%`)**: `ProbeRecord.configs_solved / configs_tried` aggregates to `Rating.hp_solve_rate`.
   - **Fair tuning axes (`--lr-only`, `--tune-wd`) & wall-time budget (`--max-trial-seconds`)**: `--lr-only` sweeps only `lr` with native defaults (and `momentum=0.9` for `SGDM`); `--tune-wd` adds `weight_decay ∈ [1e-5, 1e-1]` (log); `--max-trial-seconds` caps individual probes for wall-time-constrained sweeps.
-  - **Self-auditing (`lightbench audit`)**: computes per-task `OptSD`, `SeedSD`, `SNR`, `ICC(1,k)`, `SeedRho`, `Cap%` (fraction of optimizer means `>= 0.95 * max_d`), `Flr%` (`<= 0.05`), monotonicity inversion rate (`Inv%`), pairwise task redundancy (`|ρ| ≥ 0.90`), spectral effective rank, and single-seed vs multi-seed rank stability (`single_seed_rho`).
+  - **Self-auditing (`lightbench audit --agg ...`)**: computes per-task `OptSD`, `SeedSD`, `SNR`, `ICC(1,k)`, `SeedRho`, `Cap%` (fraction of optimizer means `>= 0.95 * max_d`), `Flr%` (`<= 0.05`), monotonicity inversion rate (`Inv%`), pairwise task redundancy (`|ρ| ≥ 0.90`), spectral effective rank, and single-seed vs multi-seed rank stability (`single_seed_rho`).
   - **Multi-GPU worker dispatch**: with `--device cuda --workers N`, `Runner` dispatches parallel spawn workers round-robin across `cuda:{i % device_count()}`.
 - **Built-in HPOs**: `zoom_sha` (default: 2-bracket crossover-safe Hyperband + local zoom), `sha`, `hyperband`, `sobol`, `random`, `tpe`, `cmaes`, `gp`, `fixed`, and `transfer:<source>`.
 - **Racing modes**: `rank` (prunes strictly separated dominated candidates), `best` (retains top-`k` contenders via `--top-k`), `full` (bisects every cell to relative `--tol`, never settling early on aggregate width).
@@ -224,11 +226,11 @@ class MyHPO(HPO):
 
 Note: Bare `"Muon"` resolves to `heavyball.Muon` (routes 2D→Muon, 1D→AdamW); use `"torch:Muon"` for PyTorch's 2D-only `Muon`. Prefix modifiers `cautious-` and `mars-` resolve through HeavyBall. Passing non-default `--storage` (`bfloat16`, `bf16+8`, `bf16+16`) to an optimizer without `storage_dtype`/`ecc` raises `ValueError`.
 
-## Empirical Highlights
+## Empirical Results (LightBench 2.2.0 — Raw `d`, `geomean`)
 
-### LightBench 2.2 Unbounded 18-Optimizer × 25-Task × 3-Seed Audit (`ZoomedSHAHPO` v2, `tol=0.05`, `confirm_stochastic=True`, `7,476` probes)
+All results below (**`20,220` total v2.2 probes**: `7,476` core + `12,744` tracks/ablations) were measured natively on the unbounded LightBench 2.2 raw `d` scale (`agg="geomean"`). Verified locally on `torch 2.14.0+cpu` (`266 passed, 1 skipped`, `hb:PSGDKron` ran unmodified) and live on **`4× RTX 4090`** CUDA (`PyTorch 2.5.1+cu124`, `266 passed, 0 failed`). Note that HeavyBall 4.0 declares `torch>=2.13`; on remote `torch 2.5.1` containers, `heavyball/kron.py:49` required a 1-line remote-only dtype cast shim (`smoothed = lower_bound.lerp(ell, (1 - beta).to(lower_bound.dtype))`) so `hb:PSGDKron` clears its step-49 preconditioner refresh without a `double`/`float` lerp mismatch. All other HeavyBall optimizers ran unmodified, and the local HeavyBall checkout was untouched.
 
-Verified locally on CPU (`265 passed, 1 skipped`) and live on **`4× RTX 4090`** CUDA (`PyTorch 2.5.1+cu124`, `266 passed, 0 failed`). Note that HeavyBall 4.0 declares `torch>=2.13`; on the remote `torch 2.5.1` container, `heavyball/kron.py:49` required a 1-line remote-only dtype cast shim (`smoothed = lower_bound.lerp(ell, (1 - beta).to(lower_bound.dtype))`) so `hb:PSGDKron` completes past its step-49 preconditioner refresh without raising a `double`/`float` lerp mismatch. All other HeavyBall optimizers ran unmodified, and the local HeavyBall checkout was untouched.
+### Core 18-Optimizer × 25-Task × 3-Seed Audit (`ZoomedSHAHPO` v2, `tol=0.05`, `confirm_stochastic=True`, `7,476` probes)
 
 | Candidate | `geomean` | Eval [lo, hi] | 95% CI [lo, hi] | `mean` | `pmean(0.5)` | Cond | Geom | Neural | NonSm | NonSt | Stoch | HP% |
 |---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -251,30 +253,52 @@ Verified locally on CPU (`265 passed, 1 skipped`) and live on **`4× RTX 4090`**
 | `LBFGS` | **0.30** | [0.29, 0.32] | [0.19, 0.42] | 0.33 | 0.25 | 0.48 | 0.63 | 0.11 | 0.23 | 0.04 | 0.44 | 2.0% |
 | `SGD` | **0.29** | [0.27, 0.31] | [0.20, 0.39] | 0.30 | 0.27 | 0.17 | 0.24 | 0.24 | 0.26 | 0.26 | 0.60 | 3.0% |
 
-- **Benchmark self-audit (`lightbench audit`, schema `v2.2`)**:
-  - **25 / 25 tasks `OK`** — **`Flagged tasks: NONE`**, **`Cap% = 0%`** on all 25 tasks, **`mean_Inv = 0.00%`** across all 1,350 cells (`0` unbracketed, `0` open).
-  - **`mean_ICC = 0.844`**, **`mean_SNR = 4.10`**, **`effective_rank = 4.61 / 18`** (`PC1=50.3%, PC2=70.3%, PC3=83.2%, PC4=90.1%, PC5=93.4%, PC6=95.6%`).
-  - **`single_seed_rho = 0.9780`** under `geomean` (vs `0.9649` under arithmetic `mean`).
-  - **Only 1 redundant pair (`|ρ| ≥ 0.90`)**: `kronecker_quadratic <-> sylvester_quadratic (+0.962)`.
-- **Why unbounded `d` + `geomean` matters**:
-  - On axis-aligned `ill_conditioned` (`d = 3.46`, `[3.375, 3.5, 3.5]`) and `layer_scale` (`d = 3.33`, `[3.375, 3.25, 3.375]`), `hb:Lion` solves past `d = 3.3` via sign updates before hitting genuine `float32` underflow. Arithmetic `mean` lets those two tasks lift `hb:Lion` to `#8` (`0.58`), whereas `geomean` reports `#12` (`0.50`) while preserving its `#1` `conditioning` family score (`0.92`).
-  - Beyond `d = 1.0`, `hb:CautiousAdamW` reaches `d = 2.17` on rotated `rosenbrock` (`[2.0, 2.5, 2.0]`; 1 seed reached `max_d=2.5`), `hb:NorMuon` reaches `d = 1.09` on `transformer_induction` (`[1.0, 1.312, 0.969]`), and `hb:Muon` reaches `d = 1.02` on `gradient_spikes` (`[1.0, 1.562, 0.5]`).
-  - Every family has a distinct capability leader: `hb:Lion` (`conditioning 0.92`), `hb:CautiousAdamW` (`geometry 1.02`), `hb:SOAP` (`neural 0.70`), `RMSprop` (`non_smooth 0.55`, `non_stationary 0.78`), and `hb:ScheduleFree` (`stochastic 0.72`).
-  - Note: All 18 optimizers were evaluated in full (`mode="full"`, `tol=0.05`); `hb:PSGDKron` completed `25/25` tasks cleanly with zero step-49 failures (`transformer_induction = 0.92`, `ill_conditioned = 0.80`, `saddle = 0.76`).
+- **Self-audit (`lightbench audit`, schema `v2.2`)**: **25 / 25 tasks `OK`** (`Flagged tasks: NONE`), **`Cap% = 0%`** across all 25 tasks (1 single seed of `hb:CautiousAdamW` reached `rosenbrock max_d=2.5`; mean `2.17 < 0.95 × 2.5`), **`mean_Inv = 0.00%`** (`0` unbracketed, `0` open), **`mean_ICC = 0.844`**, **`mean_SNR = 4.10`**, **`effective_rank = 4.61 / 18`** (`PC1=50.3%, PC2=70.3%, PC3=83.2%, PC4=90.1%, PC5=93.4%, PC6=95.6%`), **`single_seed_rho = 0.9780`** (`geomean`) vs `0.9649` (`mean`), and only **1 redundant pair (`|ρ| ≥ 0.90`)**: `kronecker_quadratic <-> sylvester_quadratic (+0.962)`.
+- **Unbounded `d > 1` highlights**: `hb:Lion` solves diagonal `ill_conditioned = 3.46` (`[3.375, 3.5, 3.5]`) and `layer_scale = 3.33` (`[3.375, 3.25, 3.375]`) before hitting genuine `float32` underflow (arithmetic `mean` jumps it to `#8` at `0.58`; `geomean` reports `#12` at `0.50` while keeping `#1` `conditioning = 0.92`). `hb:CautiousAdamW` hits `rosenbrock = 2.17`, `hb:NorMuon` hits `transformer_induction = 1.09`, and `hb:Muon` hits `gradient_spikes = 1.02`.
 
-### Methodological Ablations & Adjacent Axes *(prior bounded `v2.0`/`v2.1` `[0, 1]` scale, `0..100` units)*
+### Native v2.2 Adjacent-Axis Tracks (`12,744` additional probes, `geomean` raw `d`)
 
-The ablations below were measured on the earlier bounded `v2.0`/`v2.1` scale (`score = 100 × d`, `d ∈ [0, 1]`) and are retained solely to document framework behavior across non-optimizer axes; do not compare their numerical magnitudes directly to v2.2 raw `d`:
+#### Track 1 — Drop-In Tuning Ladder (18 optimizers × 25 tasks × 1 seed, `tol=0.05`)
+- **Untuned textbook defaults (`FixedHPO`, `2,134` probes)**: `ρ = 0.3622` (`τ = 0.2680`, `Top-3 = 0.00`) vs full-space 3-seed. Defaults collapse `AdamW` (`0.03`), `hb:ScheduleFree` (`0.03`), `hb:AdEMAMix` (`0.03`), `Adagrad` (`0.02`), and `SGD`/`SGDM`/`hb:Lion` (`0.00`), leaving `hb:NorMuon`/`hb:Muon` (`0.33`), `LBFGS` (`0.31`), and `RMSprop` (`0.28`) on top.
+- **1D `--lr-only` (`budget=12`, `2,430` probes)**: `ρ = 0.6367` (`τ = 0.5033`) vs full-space 3-seed. `hb:SOAP` (`0.57`) > `hb:NorMuon` (`0.50`) > `hb:Muon` (`0.49`) > `hb:CautiousAdamW` (`0.48`) ≈ `hb:MARSAdamW` (`0.48`) > `hb:PSGDKron` (`0.47`) > `hb:LaProp` (`0.46`) ≈ `hb:ScheduleFree` (`0.46`) ≈ `AdamW` (`0.46`) > `Adagrad` (`0.42`) ≈ `hb:AdEMAMix` (`0.42`) > `SGDM` (`0.41`) > `hb:Lion` (`0.39`) > `NAdam` (`0.37`) ≈ `RMSprop` (`0.37`) > `hb:ADOPT` (`0.34`) > `LBFGS` (`0.31`) > `SGD` (`0.28`). Unlocking `momentum`/`alpha` lifts `RMSprop` by **`+0.25 d`** (`0.37 → 0.62`, `#15 → #3`).
 
-- **Held-out stochastic confirmation (`confirm_stochastic` True vs False, 6 stochastic tasks × 8 opts × 3 seeds = 144 cells)**: Disabling confirmation inflated stochastic-task scores by `+8.55` pts on average (`+43.2` pts on `batch_size_scaling`, `+5.3` pts on `zipf_transformer`), with `27.8%` of cells inflated by >5 pts (`21.5%` by >10 pts), while confirmation added only `+3.9%` total `step_evals`.
-- **Tuning-regime ladder (18 optimizers × 25 tasks)**: Untuned textbook defaults (`FixedHPO`) collapsed most adaptive optimizers (`AdamW 3.7`, `RMSprop 5.7`, `hb:SOAP 23.2` vs `LBFGS 44.8`, `hb:Muon 42.3`); full-space equal-budget (`budget=12`) correlated with unbounded `ZoomedSHAHPO` v2 at `ρ = 0.9463` (`τ = 0.8170`).
-- **Equal-budget 7-HPO comparison (`budget=12`, 6 tasks × 3 optimizers `AdamW`, `hb:SOAP`, `hb:Lion`)**: `zoom_sha` v2 led (`74.3`) > `cmaes` (`72.9`) > `hyperband` (`68.7`) ≈ `tpe` (`68.7`) > `sha` (`63.7`) > `sobol` (`60.4`) > `random` (`57.5`), outperforming single-bracket `sha` by `+26.6` pts on crossover-prone `hb:Lion` (`60.7` vs `34.1`).
-- **Training-length & HPO-budget stability (8 tasks, 12 optimizers)**: Baseline vs `2× steps`: `ρ = 0.8671` (`τ = 0.6970`); baseline vs `2× HPO`: `ρ = 0.8581` (`τ = 0.7176`).
-- **Cost–accuracy Pareto frontier (`tol × seeds`, 18 optimizers × 25 tasks)**: Fast screening (`seeds=1, tol=0.125`, `4.8×` fewer `step_evals`) reached `ρ = 0.9814` (`1.00` Top-3 recall); `mode="best"` (`top_k=1`) pruned `12/18` dominated candidates saving `19.1%` `step_evals` (`ρ = 0.9917`).
-- **Live CUDA precision & wall-time (`4× RTX 4090`, `AdamW` across 9 presets)**: `amp_fp16`/`float32` `58.9` ≈ `amp_bf16`/`grad_fp8_e4m3`/`grad_int4` `57.8` > `weight_int8`/`bfloat16` `47.9` > `bf16_sr` `41.7` > `weight_int4` `2.1`. Under a strict `max_trial_seconds=8.0` eager-CUDA cap on 3 neural tasks, `AdamW[8s]` retained `21.9` while HeavyBall eager Python overhead timed out before 1,024 steps.
-- **Throughput note**: For compact LightBench tasks in eager mode (`TORCHDYNAMO_DISABLE=1`), multi-core CPU is faster per worker than CUDA due to Python/kernel-launch overhead (128-step `transformer_induction` on EPYC 7542 vs RTX 4090: `hb:SOAP` `3.88s` vs `8.87s`, `hb:Muon` `4.85s` vs `11.95s`, identical metrics).
-- **LR schedules, clipping, weight averaging & ECC**: Decay (`wsd`/`cosine`/`linear`) beat `constant` by `+7.5` to `+13.7` pts; `SGDM[clip:agc]` beat `SGDM[clip:none]` (`60.4` vs `54.2`, lifting `heavy_tail_noise`); `ema995` (`60.9`) and `swa` (`57.8`) beat `ema:none` (`37.5`); `precision_swamping` exposed `AdamW[float32/amp_bf16]` `100.0` vs `AdamW[bfloat16]` `71.9` and `SGD[bf16_sr]` `46.9` vs `SGD[bfloat16]` `9.4`; HeavyBall 4.0 `bf16+16` == `bf16+8` == `float32` (`76.9`) with `TransferHPO` matching `74.4` at 7.5–8× fewer `step_evals`.
+#### Track 2 — Equal-Budget 7-HPO Comparison (`budget=12`, `tol=0.08`, 3 opts × 6 tasks × 2 seeds, `1,159` probes)
+| HPO | Mean `geomean` | `hb:SOAP` | `AdamW` | `hb:Lion` |
+|---|---:|---:|---:|---:|
+| `cmaes` | **0.60** | **0.73** | **0.68** | 0.42 |
+| `zoom_sha` | **0.59** | **0.73** | 0.57 | **0.47** |
+| `sha` | 0.50 | 0.67 | 0.55 | 0.29 |
+| `tpe` | 0.48 | 0.63 | 0.51 | 0.30 |
+| `hyperband` | 0.48 | 0.62 | 0.57 | 0.27 |
+| `sobol` | 0.45 | 0.64 | 0.53 | 0.23 |
+| `random` | 0.44 | 0.56 | 0.56 | 0.24 |
+
+2-bracket `zoom_sha` outperforms single-bracket `sha` by **`+0.18 d`** on crossover-prone `hb:Lion` (`0.47` vs `0.29`).
+
+#### Track 3 — Precision, Quantization, Swamping & HeavyBall 4.0 State ECC (`970` probes)
+- **Precision & quantization (`AdamW`, 6 tasks, `454` probes)**: `float64`/`float32` (`0.62`) ≈ `amp_bf16` (`0.61`) ≈ `grad_fp8_e4m3`/`grad_int8`/`grad_fp8_e5m2` (`0.60`) > `grad_int4` (`0.57`) > `bfloat16`/`bf16_sr` (`0.56`) > `weight_int8`/`amp_fp16` (`0.54`) > `fp16_sr` (`0.49`) > `float16` (`0.12`; `0.00` on 5/6 tasks).
+- **RTN swamping vs stochastic rounding (`SGD`, `precision_swamping`)**: `float32` (`0.36`) ≈ `amp_bf16` (`0.33`) > **`bf16_sr` (`0.20`, `10×` RTN)** > `bfloat16` (`0.02`).
+- **HeavyBall 4.0 state storage/ECC + `TransferHPO` (6 tasks, `496` probes)**:
+  - `hb:SOAP`: `float32` `0.80` == **`bf16+16` `0.80`** ≥ `bf16+8` `0.77` ≥ `bfloat16` `0.76`.
+  - `hb:AdamW`: `float32` `0.68` == **`bf16+16` `0.68`** == **`bf16+8` `0.68`** ≥ `bfloat16` `0.65`.
+  - `TransferHPO` cut `step_evals` by **`14–15×`** (`~39k–42k` vs `~538k–656k`) while matching the precision ordering (`bf16+16`/`bf16+8` ≥ `bfloat16`).
+
+#### Track 4 — LR Schedules, Gradient Clipping, EMA/SWA & Weight Decay (`1,515` probes)
+- **LR schedules (`6` schedules × `4` opts × `6` tasks, `838` probes)**: **`wsd` (`0.66`)** > `cosine` (`0.65`) > `linear` (`0.63`) > `warmup_constant` (`0.62`) > `inv_sqrt` (`0.61`) > `constant` (`0.61`).
+- **Gradient clipping (`4` clips × `4` opts × `4` outlier/non-smooth tasks, `358` probes)**: **`agc` (`0.61`)** > `norm1` (`0.56`) > `none` (`0.53`) > `value1` (`0.52`). On `gradient_spikes`, `agc` lifts `hb:Muon` **`0.98 → 1.84`** and `SGD`/`SGDM` **`0.73 → 0.95`**.
+- **EMA/SWA vs cosine (`AdamW`, 4 tasks, `117` probes)**: `AdamW@cosine` (`0.68`) ≈ **`swa` (`0.66`)** ≈ **`ema995` (`0.66`)** > `ema99` (`0.61`) > `ema:none` (`0.55`).
+- **Known zero-origin shortcut caveat (`weight_int4` & `--tune-wd`)**: Symmetric `weight_int4` snaps tiny coordinates directly to exact `0.0`, collapsing on shifted/neural tasks (`precision_swamping`/`attention_recall`/`zipf_transformer = 0.016`) while artificially solving zero-centered `kronecker_quadratic` (`8.0`), `ill_conditioned` (`2.69`), and `rosenbrock` (`2.5`). Similarly, `--tune-wd` (`track4d_wd_tuned`, `hb:SOAP 2.13`, `AdamW 2.08` vs `wd=0` `0.80`/`0.68`) shrinks weights directly toward `0` on zero-centered quadratics while staying neutral/slightly negative on `attention_recall`, `heavy_tail_noise`, and `moving_target`. Interpret `weight_int4` and `--tune-wd` on shifted/neural tasks until off-origin shifts are expanded in a future release.
+
+#### Track 5 — Cost–Accuracy Pareto, Confirmation, Invariance, Racing & Wall-Time
+- **Track 0 — Offline cost–accuracy Pareto (`seeds × tol` vs 3-seed `tol=0.05` `geomean`)**:
+  - `1 seed, tol=0.125`: **`4.61×` cheaper** (`1,595` probes, `24.9M` `step_evals`), **`ρ = 0.9876`**, `τ = 0.9346`, `Top-3 = 1.00`, `MAE = 0.0169`.
+  - `1 seed, tol=0.05`: **`3.01×` cheaper**, **`ρ = 0.9938`**, `τ = 0.9608`, `Top-3 = 1.00`, `MAE = 0.0088`.
+  - `2 seeds, tol=0.125`: **`2.30×` cheaper**, **`ρ = 0.9814`**, `Top-3 = 1.00`, `MAE = 0.0122`.
+- **Track 5a — Held-out stochastic confirmation (`confirm_stochastic` True vs False, 6 tasks × 6 opts × 2 seeds)**: Disabling confirmation inflated scores by **`+0.1163 d`** on average (`+0.5052` on `batch_size_scaling`, `+0.0938` on `zipf_transformer`, `+0.0469` on `gradient_spikes`, `+0.0339` on `noisy_quadratic`, `41.7%` inflated `>0.05 d`, `25.0%` `>0.10 d`) for only **`+7.41%`** `step_evals` overhead.
+- **Track 5b — Step-scale & HPO-budget invariance (12 opts × 6 tasks)**: `2× steps` **`ρ = 0.9930`** (`τ = 0.9697`, `Top-3 = 1.00`, `Top-5 = 1.00`); `2× HPO` (`explore=40, zoom=20`) **`ρ = 0.9650`** (`τ = 0.8788`, `Top-3 = 1.00`, `MAE = 0.0236`).
+- **Track 5c — Live racing (18 opts × 6 tasks vs `mode="full"`)**: `best(k=1)` pruned `12/18` candidates saving **`17.4%` `step_evals`** (`17.8%` probes) with exact winner match (`hb:CautiousAdamW`), `ρ = 0.9917`, `Top-3 = 1.00`; `best(k=3)` pruned `9/18` saving `14.5%` `step_evals` (`ρ = 0.9876`); `rank` achieved `ρ = 1.0000`.
+- **Track 5d — Quality-at-wall-time (`max_trial_seconds=2.0` vs uncapped, 3 neural tasks, eager CPU)**: Uncapped `hb:SOAP` (`0.62`) > `hb:PSGDKron` (`0.55`) > `hb:Muon` (`0.49`) > `hb:CautiousAdamW` (`0.44`) > `RMSprop` (`0.42`) > `AdamW` (`0.38`) > `SGDM` (`0.26`); under a `2.0s` per-probe cap, `RMSprop` (`0.24`) > `AdamW` (`0.21`) > `SGDM` (`0.15`) while HeavyBall eager Python overhead stopped at `0.00`.
 
 ## License
 
-BSD 3-Clause License.
+BSD 3-Clause License. See [LICENSE](LICENSE).
