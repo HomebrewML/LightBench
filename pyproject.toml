@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=75.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "lightbench"
-version = "2.0.0"
+version = "2.2.0"
 description = "Principled, general capability benchmark suite for PyTorch optimizers, HPO, precision, and quantization"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "BSD-3-Clause"
+license-files = ["LICENSE"]
 authors = [{ name = "LightBench Authors", email = "github.lightbench@nestler.sh" }]
 classifiers = [
     "Intended Audience :: Science/Research",
@@ -35,11 +36,16 @@ dev = [
 lightbench = "lightbench.cli:app"
 
 [project.urls]
+Homepage = "https://github.com/HomebrewML/LightBench"
 Source = "https://github.com/HomebrewML/LightBench"
+Issues = "https://github.com/HomebrewML/LightBench/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["lightbench*"]
+
+[tool.setuptools.package-data]
+lightbench = ["py.typed"]
 
 [tool.ruff]
 line-length = 120

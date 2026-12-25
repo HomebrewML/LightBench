@@ -414,7 +414,7 @@ def run(
     config: RunConfig | None = None,
     probe_fn: Callable[..., ProbeRecord] | None = None,
 ) -> BenchmarkResult:
-    """Run LightBench 2.0 with global interval racing, batching, caching, transfer, and parallelism."""
+    """Run LightBench 2.2 with global interval racing, batching, caching, transfer, and parallelism."""
     cfg = config if config is not None else RunConfig()
     if cfg.mode not in ("rank", "best", "full"):
         raise ValueError(f"Unknown mode='{cfg.mode}'. Expected 'rank', 'best', or 'full'.")

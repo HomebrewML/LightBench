@@ -1,4 +1,4 @@
-"""Verify all 25 LightBench 2.0 tasks across dtypes, nonzero gradients, isolation, and closure safety."""
+"""Verify all 25 LightBench 2.2 tasks across dtypes, nonzero gradients, isolation, and closure safety."""
 
 from __future__ import annotations
 

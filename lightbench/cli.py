@@ -1,4 +1,4 @@
-"""Command-line interface for LightBench 2.0."""
+"""Command-line interface for LightBench 2.2."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from pathlib import Path
 
 import typer
 
+from lightbench import __version__
 from lightbench.hpo import HPOConfig
 from lightbench.modifiers import available_clips, available_emas, resolve_clip, resolve_ema
 from lightbench.precision import available_precisions, resolve_precision
@@ -19,6 +20,26 @@ from lightbench.types import dtype_name
 app = typer.Typer(add_completion=False, pretty_exceptions_enable=False)
 
 
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"lightbench {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def _main(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        callback=_version_callback,
+        is_eager=True,
+        help="Show the LightBench version and exit.",
+    ),
+) -> None:
+    """LightBench 2.2 CLI."""
+
+
 @app.command()
 def tasks(
     family: list[str] = typer.Option([], "--family", help="Filter to family name(s)."),
@@ -26,7 +47,7 @@ def tasks(
     dtype: list[str] = typer.Option([], "--dtype", help="Require support for dtype(s)."),
     markdown: bool = typer.Option(False, "--markdown", help="Format output as Markdown."),
 ) -> None:
-    """List available LightBench 2.0 capability tasks."""
+    """List available LightBench 2.2 capability tasks."""
     s = get_suite(
         families=family or None,
         tags=tag or None,
@@ -140,6 +161,7 @@ def run(
     max_eval_width: float = typer.Option(0.04, "--max-eval-width", help="Aggregate eval bracket width target."),
     weight_by: str = typer.Option("family", "--weight-by", help="Weighting: family | task."),
     agg: str = typer.Option("geomean", "--agg", help="Aggregation: geomean | mean | pmean."),
+    p: float = typer.Option(0.5, "--p", help="Power exponent when --agg pmean."),
     seeds: int = typer.Option(1, "--seeds", help="Number of random seeds per task."),
     step_scale: float = typer.Option(1.0, "--steps-scale", help="Multiply each task's default steps."),
     weight_decay: float = typer.Option(0.0, "--weight-decay", help="Weight decay passed to optimizers."),
@@ -171,7 +193,7 @@ def run(
     markdown: bool = typer.Option(False, "--markdown", help="Format tables as Markdown."),
     quiet: bool = typer.Option(False, "--quiet", help="Suppress per-probe progress lines."),
 ) -> None:
-    """Run LightBench 2.0 across optimizers, HPO algorithms, precisions, and storage modes."""
+    """Run LightBench 2.2 across optimizers, HPO algorithms, precisions, and storage modes."""
     eff_precisions = precision or dtype or ["float32"]
     req_dtypes = set()
     for p in eff_precisions:
@@ -193,6 +215,7 @@ def run(
         max_eval_width=max_eval_width,
         weight_by=weight_by,
         agg=agg,
+        p=p,
         seeds=seeds,
         step_scale=step_scale,
         weight_decay=weight_decay,
@@ -224,7 +247,7 @@ def run(
         device=device,
         config=cfg,
     )
-    ratings = res.aggregate(group_by="none", weight_by=weight_by, agg=agg)
+    ratings = res.aggregate(group_by="none", weight_by=weight_by, agg=agg, p=p)
     typer.echo("\n" + res.format_table(ratings, markdown=markdown))
     if matrix:
         typer.echo("\n" + res.format_matrix(markdown=markdown))
@@ -251,6 +274,7 @@ def report(
     ),
     weight_by: str = typer.Option("family", "--weight-by", help="Weighting: family | task."),
     agg: str = typer.Option("geomean", "--agg", help="Aggregation: geomean | mean | pmean."),
+    p: float = typer.Option(0.5, "--p", help="Power exponent when --agg pmean."),
     compare: str | None = typer.Option(None, "--compare", help="Pairwise comparison formatted as A,B."),
     matrix: bool = typer.Option(False, "--matrix", help="Print per-task matrix."),
     markdown: bool = typer.Option(False, "--markdown", help="Format tables as Markdown."),
@@ -273,7 +297,7 @@ def report(
         parts = [p.strip() for p in compare.split(",")]
         if len(parts) != 2:
             raise typer.BadParameter("--compare must be formatted as 'CAND_A,CAND_B'.")
-        cmp = res.compare(parts[0], parts[1], weight_by=weight_by, agg=agg)
+        cmp = res.compare(parts[0], parts[1], weight_by=weight_by, agg=agg, p=p)
         typer.echo(
             f"{cmp.a} - {cmp.b}: delta={cmp.delta:+.2f} "
             f"eval=[{cmp.eval_lo:+.2f}, {cmp.eval_hi:+.2f}] "
@@ -283,7 +307,7 @@ def report(
         )
         return
 
-    ratings = res.aggregate(group_by=group_by, weight_by=weight_by, agg=agg)
+    ratings = res.aggregate(group_by=group_by, weight_by=weight_by, agg=agg, p=p)
     typer.echo(res.format_table(ratings, markdown=markdown))
     if matrix:
         typer.echo("\n" + res.format_matrix(markdown=markdown))
@@ -301,6 +325,9 @@ def audit(
     redundancy_threshold: float = typer.Option(
         0.90, "--redundancy-threshold", help="Absolute Spearman |rho| threshold for flagging redundant task pairs."
     ),
+    agg: str = typer.Option(
+        "geomean", "--agg", help="Aggregation for single-seed rank stability: geomean | mean | pmean."
+    ),
     markdown: bool = typer.Option(False, "--markdown", help="Format audit table as Markdown."),
 ) -> None:
     """Audit benchmark reliability (ICC, SNR), saturation, redundancy, and effective rank."""
@@ -312,5 +339,5 @@ def audit(
         families=family or None,
         tags=tag or None,
     )
-    report_obj = res.audit(redundancy_threshold=redundancy_threshold)
+    report_obj = res.audit(redundancy_threshold=redundancy_threshold, agg=agg)
     typer.echo(report_obj.format_report(markdown=markdown))

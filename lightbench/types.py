@@ -1,4 +1,4 @@
-"""Core data structures, Candidate model, and dtype/filter helpers for LightBench 2.0."""
+"""Core data structures, Candidate model, and dtype/filter helpers for LightBench 2.2."""
 
 from __future__ import annotations
 

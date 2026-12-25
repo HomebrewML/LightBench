@@ -2,31 +2,47 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: ["master", "v2-rebuild"]
   pull_request:
 
 jobs:
-  pre-commit:
+  test-and-build:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
 
     steps:
       - name: Check out
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install torch==2.3.1 --extra-index-url https://download.pytorch.org/whl/cpu
-          pip install .[dev]
-          pip install pre-commit
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[dev]"
 
-      - name: Run pre-commit (lint only)
-        run: pre-commit run --all-files
+      - name: Lint and format check
+        run: |
+          ruff check lightbench tests
+          ruff format --check lightbench tests
 
-      - name: Run pytest
-        run: python -m pytest
+      - name: Run tests
+        run: pytest tests -q
+
+      - name: Build and verify distributions
+        run: |
+          python -m build
+          twine check dist/*
+
+      - name: Smoke-install wheel
+        run: |
+          pip install --force-reinstall --no-deps dist/*.whl
+          lightbench --version
+          lightbench tasks
