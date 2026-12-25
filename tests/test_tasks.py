@@ -1,4 +1,4 @@
-"""Verify all 25 LightBench 3.1 tasks across dtypes, nonzero optima, isolation, and closure safety."""
+"""Verify all 25 LightBench tasks across dtypes, nonzero optima, isolation, and closure safety."""
 
 from __future__ import annotations
 

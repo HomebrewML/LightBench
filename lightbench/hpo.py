@@ -300,7 +300,7 @@ class TrialEvaluator:
         check_every: int,
         rungs: Sequence[int],
     ) -> list[TrialResult]:
-        # Scope eager execution to each trial rather than mutating global TORCHDYNAMO_DISABLE.
+        # Run small-model trial loops eagerly to avoid Dynamo recompile overhead.
         with torch.compiler.set_stance("force_eager"):
             return self._execute_eager(configs, steps=steps, check_every=check_every, rungs=rungs)
 
@@ -1143,7 +1143,7 @@ def resolve_hpo(spec: str | HPO | HPOConfig, *, budget: float | None = None, hpo
         return TransferHPO(spec.strip().split(":", 1)[1])
 
     eff_budget = budget if budget is not None else (hpo_cfg.budget if hpo_cfg is not None else None)
-    if key in ("zoom_sha", "sha_zoom", "default"):
+    if key in ("zoom_sha", "default"):
         cfg = hpo_cfg or HPOConfig()
         return ZoomedSHAHPO(
             budget=eff_budget,
@@ -1218,7 +1218,7 @@ def evaluate_probe(
     space = opt_spec.active_space(template.init_params)
 
     if not math.isfinite(template.init_metric) or any(not torch.isfinite(p).all() for p in template.init_params):
-        meta = template.task.meta
+        meta = template.meta
         return ProbeRecord(
             candidate=cand_name,
             axes=axes,
@@ -1262,7 +1262,7 @@ def evaluate_probe(
     hpo_obj.search(evaluator, space, warm_starts=warm_starts, seed=seed)
     wall = time.perf_counter() - t0
 
-    meta = template.task.meta
+    meta = template.meta
     steps_used = max((r.steps_run for r in evaluator.history), default=0)
     return ProbeRecord(
         candidate=cand_name,

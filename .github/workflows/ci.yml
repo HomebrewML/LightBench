@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ["master", "v2-rebuild"]
+    branches: ["master"]
   pull_request:
 
 jobs:
@@ -64,5 +64,5 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install -e ".[heavyball,optuna,dev]"
 
-      - name: Run full test suite (including HeavyBall 4.0 and Optuna 5.x)
+      - name: Run full test suite (with HeavyBall and Optuna)
         run: pytest tests -q

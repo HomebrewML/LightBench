@@ -1,4 +1,4 @@
-"""Shared task helpers: RMS error, bf16/fp16-exact nonzero optima, and exact Student-t sampling."""
+"""Shared task helpers: RMS error, exact nonzero optima, and Student-t sampling."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Shifted stochastic gradient noise, exact Student-t heavy tails, outliers, and batch-size scaling tasks."""
+"""Stochastic gradient noise, Student-t heavy tails, outliers, and batch-size scaling tasks."""
 
 from __future__ import annotations
 

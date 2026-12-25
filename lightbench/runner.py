@@ -25,7 +25,7 @@ from lightbench.modifiers import ClipSpec, EMASpec, resolve_clip, resolve_ema
 from lightbench.optim import OptimizerSpec, normalize_storage, resolve_optimizer
 from lightbench.precision import PrecisionSpec, resolve_precision
 from lightbench.schedule import ScheduleSpec, resolve_schedule
-from lightbench.scoring import BenchmarkResult, cell_bracket
+from lightbench.scoring import SCHEMA_VERSION, BenchmarkResult, cell_bracket
 from lightbench.task import Task, TaskSuite, get_template
 from lightbench.task import suite as default_suite
 from lightbench.types import Candidate, CellKey, ProbeRecord
@@ -407,7 +407,7 @@ def _runtime_env(device: torch.device) -> dict[str, str | None]:
             return None
 
     return {
-        "lightbench": _pkg_ver("lightbench") or "3.1.0",
+        "lightbench": _pkg_ver("lightbench") or "1.0.0",
         "python": platform.python_version(),
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
@@ -436,7 +436,7 @@ def run(
     config: RunConfig | None = None,
     probe_fn: Callable[..., ProbeRecord] | None = None,
 ) -> BenchmarkResult:
-    """Run LightBench 3.1 with global interval racing, batching, caching, transfer, and parallelism."""
+    """Run LightBench with global interval racing, batching, caching, transfer, and parallelism."""
     cfg = config if config is not None else RunConfig()
     if cfg.mode not in ("rank", "best", "full"):
         raise ValueError(f"Unknown mode='{cfg.mode}'. Expected 'rank', 'best', or 'full'.")
@@ -508,7 +508,7 @@ def run(
     if cache_path is not None and cache_path.exists():
         loaded = BenchmarkResult.load(cache_path)
         fp_ok = loaded.run_fingerprint is None or loaded.run_fingerprint == run_fingerprint
-        if loaded.schema_version == "3.1" and fp_ok:
+        if loaded.schema_version == SCHEMA_VERSION and fp_ok:
             for p in loaded.probes:
                 key = (p.candidate, p.task, p.seed)
                 if key in expected_set and abs(p.weight_decay - cfg.weight_decay) <= 1e-12:
@@ -519,8 +519,8 @@ def run(
                 print(f"[lightbench] Reused {len(probes)} cached probes from {cache_path}")
         elif cfg.verbose:
             reason = (
-                f"schema v{loaded.schema_version} (expected 3.1)"
-                if loaded.schema_version != "3.1"
+                f"schema {loaded.schema_version} (expected {SCHEMA_VERSION})"
+                if loaded.schema_version != SCHEMA_VERSION
                 else "incompatible run_fingerprint"
             )
             print(f"[lightbench] Ignoring incompatible cache ({reason}) in {cache_path}; starting fresh.")
@@ -544,7 +544,7 @@ def run(
     new_probes = 0
     env_info = _runtime_env(dev)
     header = {
-        "__lightbench__": "3.1",
+        "__lightbench__": SCHEMA_VERSION,
         "env": env_info,
         "run_fingerprint": run_fingerprint,
         "expected_cells": [list(c) for c in expected_cells],

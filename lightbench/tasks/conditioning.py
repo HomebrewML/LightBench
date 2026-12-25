@@ -1,4 +1,4 @@
-"""Conditioning, Kronecker vs dense non-separable curvature, multi-scale, and swamping tasks."""
+"""Conditioning, Kronecker and dense curvature, multi-scale, and precision-swamping tasks."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ class IllConditioned(Task):
     meta = TaskMeta(
         name="ill_conditioned",
         family="conditioning",
-        summary="Shifted diagonal quadratic with log-spaced Hessian spectrum and unmasked RMS error.",
+        summary="Shifted diagonal quadratic with log-spaced Hessian spectrum (RMS parameter error).",
         tags=frozenset({"convex", "deterministic", "vector"}),
         default_steps=1024,
         cost_hint=0.5,

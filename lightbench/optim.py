@@ -1,4 +1,4 @@
-"""Optimizer resolution, PyPI HeavyBall 4.0 integration, storage specs, and active HPO spaces."""
+"""Optimizer resolution, HeavyBall integration, storage specs, and active HPO spaces."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ _STORAGE_ALIASES: dict[str, str] = {
 
 
 def normalize_storage(storage: str | None) -> str:
-    """Normalize a HeavyBall 4.0 optimizer-state storage specification."""
+    """Normalize a HeavyBall optimizer-state storage specification."""
     if storage is None:
         return "float32"
     key = str(storage).strip().lower()
@@ -38,7 +38,7 @@ def normalize_storage(storage: str | None) -> str:
 
 
 def storage_kwargs(storage: str | None) -> dict[str, Any]:
-    """Map a storage-precision spec to HeavyBall 4.0 ``storage_dtype`` kwargs."""
+    """Map a storage-precision spec to HeavyBall ``storage_dtype`` kwargs."""
     norm = normalize_storage(storage)
     if norm == "float32":
         return {}
@@ -376,7 +376,7 @@ def _spec_from_factory(
         if not _supports_storage(factory):
             raise ValueError(
                 f"Optimizer '{name}' does not support storage='{norm_storage}'. "
-                f"Use a HeavyBall 4.0 optimizer such as 'hb:AdamW' or 'hb:SOAP'."
+                f"Use a HeavyBall optimizer such as 'hb:AdamW' or 'hb:SOAP'."
             )
         fixed.update(st_kw)
 
@@ -498,9 +498,7 @@ def resolve_optimizer(
         if mlow in ("hb", "heavyball"):
             factory = _find_heavyball_optim(attr_name)
             if factory is None:
-                raise ImportError(
-                    f"Optimizer '{label}' requires HeavyBall 4.0 to be installed and define '{attr_name}'."
-                )
+                raise ImportError(f"Optimizer '{label}' requires HeavyBall to be installed and define '{attr_name}'.")
             return _spec_from_factory(
                 label,
                 factory,
@@ -522,7 +520,7 @@ def resolve_optimizer(
             lr_only=lr_only,
         )
 
-    # Composable HeavyBall 4.0 prefix modifiers (cautious-AdamW, mars-AdamW, cautious-mars-SOAP, ...)
+    # Composable HeavyBall prefix modifiers (cautious-AdamW, mars-AdamW, cautious-mars-SOAP, ...)
     modifiers: set[str] = set()
     changed = True
     while changed:
@@ -598,6 +596,6 @@ def resolve_optimizer(
             )
 
     raise ValueError(
-        f"Unknown optimizer '{label}'. Provide a torch.optim name, HeavyBall 4.0 name, "
+        f"Unknown optimizer '{label}'. Provide a torch.optim name, HeavyBall name, "
         f"'torch:Class' / 'hb:Class' / 'module:Class' path, or OptimizerSpec."
     )

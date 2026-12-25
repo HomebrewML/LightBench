@@ -13,10 +13,10 @@ runner = CliRunner()
 
 
 def test_cli_version() -> None:
-    assert lightbench.__version__ == "3.1.0"
+    assert lightbench.__version__ == "1.0.0"
     res = runner.invoke(app, ["--version"])
     assert res.exit_code == 0, res.stdout
-    assert "3.1.0" in res.stdout
+    assert lightbench.__version__ in res.stdout
 
 
 def test_cli_tasks_and_precisions() -> None:

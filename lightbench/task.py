@@ -30,7 +30,7 @@ class TaskState:
 
 
 class Task(ABC):
-    """Base class for every LightBench 3.1 capability task.
+    """Base class for every LightBench capability task.
 
     Subclasses define ``meta``, ``describe_difficulty(d)``, ``__init__`` (calling
     ``super().__init__`` with ``init_params`` and ``target_metric``), ``loss_batch``,
@@ -61,14 +61,10 @@ class Task(ABC):
             stacked = tuple(p.unsqueeze(0) for p in self.init_params)
             self.init_metric = float(self.metric_batch(stacked, 0, self.new_state(1))[0].item())
 
-    @property
-    def task(self) -> Task:
-        return self
-
     @classmethod
     @abstractmethod
     def describe_difficulty(cls, d: float) -> str:
-        """Human-readable description of the task's knob(s) at difficulty ``d in [0, 1]``."""
+        """Human-readable description of the task's difficulty knob(s) at ``d >= 0.0``."""
 
     @classmethod
     def build_template(cls, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> Task:

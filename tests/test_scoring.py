@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from lightbench.scoring import BenchmarkResult, cell_bracket
+from lightbench.scoring import SCHEMA_VERSION, BenchmarkResult, cell_bracket
 from lightbench.types import ProbeRecord
 
 
@@ -143,7 +143,7 @@ def test_dual_uncertainty_weighting_and_geomean_properties() -> None:
     m_out = res_out.aggregate(agg="mean", n_boot=0)[0].score
     p_out_s = res_out.aggregate(agg="pmean", p=0.5, n_boot=0)[0].score
     assert g_out < m_out
-    assert p_out_s > 1.0  # unclipped pmean!
+    assert p_out_s > 1.0
 
     # Compare with unbracketed candidate stays finite-NaN-free: [2.0, inf] - [0.0, 0.5] = [1.5, inf].
     p_cmp = [_probe("A", "t1", "f1", "float32", 2.0, True), _probe("B", "t1", "f1", "float32", 0.5, False)]
@@ -197,10 +197,10 @@ def test_multi_axis_filter_group_compare_and_jsonl_roundtrip(tmp_path: Path) -> 
     path = tmp_path / "run.jsonl"
     res.save(path)
     header = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
-    assert header["__lightbench__"] == "3.1"
+    assert header["__lightbench__"] == SCHEMA_VERSION
     assert "env" in header
     loaded = BenchmarkResult.load(path)
-    assert loaded.schema_version == "3.1"
+    assert loaded.schema_version == SCHEMA_VERSION
     assert len(loaded.probes) == 4
     assert ("A[bf16]", "t_unprobed", 0) in loaded.expected_cells
     assert loaded.statuses["B[bf16]"] == "pruned_separated"
@@ -304,7 +304,7 @@ def test_benchmark_audit_reliability_redundancy_and_flags() -> None:
         return ProbeRecord(**{**base.to_dict(), "seed": seed, "tags": tuple(base.tags)})
 
     probes: list[ProbeRecord] = []
-    # t_good: strong reliable separation across 4 candidates & 2 seeds (A=100, B=75, C=25, D=0).
+    # t_good: strong reliable separation across 4 candidates & 2 seeds (A=1.0, B=0.75, C=0.25, D=0.0).
     for s in (0, 1):
         probes.extend(
             [
@@ -330,7 +330,7 @@ def test_benchmark_audit_reliability_redundancy_and_flags() -> None:
         # t_sat: everyone solves 1.0 -> SATURATED + LOW_VAR.
         for c in ("A", "B", "C", "D"):
             probes.append(_p_seed(c, "t_sat", "f2", s, 1.0, True))
-        # t_ceil: 2/4 = 50% hit max_d -> triggers tightened CEILING_HEAVY (>= 40%).
+        # t_ceil: 2/4 = 50% hit max_d -> triggers CEILING_HEAVY (>= 40%).
         probes.extend(
             [
                 _p_seed("A", "t_ceil", "f2", s, 1.0, True),

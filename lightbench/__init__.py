@@ -1,4 +1,4 @@
-"""LightBench 3.1: minimal, general capability benchmark for optimizers and adjacent axes."""
+"""LightBench: minimal, general capability benchmark for optimizers and adjacent training axes."""
 
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
@@ -6,7 +6,7 @@ from importlib.metadata import version as _pkg_version
 try:
     __version__ = _pkg_version("lightbench")
 except PackageNotFoundError:
-    __version__ = "3.1.0"
+    __version__ = "1.0.0"
 
 from lightbench.audit import BenchmarkAudit, TaskAudit, audit_result
 from lightbench.hpo import (

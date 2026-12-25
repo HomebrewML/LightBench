@@ -1,4 +1,4 @@
-"""Shifted non-smooth, row-sparse, and quantized-gradient optimization tasks."""
+"""Non-smooth, row-sparse, and quantized-gradient optimization tasks."""
 
 from __future__ import annotations
 

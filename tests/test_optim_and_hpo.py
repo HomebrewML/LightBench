@@ -1,4 +1,4 @@
-"""Tests for optimizer resolution (PyTorch + HeavyBall 4.0 + custom), PrecisionSpec, and HPOs."""
+"""Tests for optimizer resolution (PyTorch, HeavyBall, and custom), PrecisionSpec, and HPOs."""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ def test_compact_search_spaces_torch_and_custom() -> None:
         resolve_optimizer("torch:AdamW", storage="bf16+8")
 
 
-def test_heavyball_4_resolution_and_active_spaces() -> None:
+def test_heavyball_resolution_and_active_spaces() -> None:
     pytest.importorskip("heavyball")
     tpl_mat = get_template("kronecker_quadratic", 0.2, "cpu", torch.float32, seed=0)
     tpl_vec = get_template("ill_conditioned", 0.2, "cpu", torch.float32, seed=0)
@@ -124,7 +124,7 @@ def test_heavyball_optimizers_and_storage_run_cleanly() -> None:
         assert rec.storage == storage
         assert math.isfinite(rec.best_metric)
 
-    # Confirm bfloat16+8 really allocates int8 ECC buffers (not silently running float32).
+    # Confirm bfloat16+8 allocates int8 ECC buffers.
     w = torch.nn.Parameter(torch.randn(8, 8))
     opt_ecc = resolve_optimizer("hb:AdamW", storage="bfloat16+8").build([w], lr=0.01)
     with torch.compiler.set_stance("force_eager"):
@@ -344,10 +344,10 @@ def test_modifiers_clip_and_ema_execution() -> None:
     assert rec_swa.ema == "swa" and math.isfinite(rec_swa.best_metric)
     assert rec_ema.best_metric != base.best_metric or rec_swa.best_metric != base.best_metric
 
-    # Verify slab optimizer compatibility (HeavyBall SOAP) with clipping + EMA.
+    # Verify HeavyBall SOAP compatibility with clipping and EMA.
     pytest.importorskip("heavyball")
     tpl_mat = get_template("kronecker_quadratic", 0.0, "cpu", torch.float32, seed=0)
-    rec_slab = evaluate_probe(
+    rec_hb = evaluate_probe(
         resolve_optimizer("hb:SOAP"),
         tpl_mat,
         steps=64,
@@ -357,8 +357,8 @@ def test_modifiers_clip_and_ema_execution() -> None:
         check_every=16,
         seed=0,
     )
-    assert rec_slab.clip == "norm1" and rec_slab.ema == "ema99"
-    assert math.isfinite(rec_slab.best_metric)
+    assert rec_hb.clip == "norm1" and rec_hb.ema == "ema99"
+    assert math.isfinite(rec_hb.best_metric)
 
 
 def test_tune_weight_decay_and_configs_solved() -> None:
@@ -649,28 +649,28 @@ def test_lr_only_preserves_native_defaults_and_sgdm_momentum() -> None:
     assert "betas" not in soap_lr.to_group_kwargs({"lr": 1e-2})
 
 
-def test_zoom_sha_v2_crossover_rescue_rosenbrock_and_lion() -> None:
-    # Exact regression tests for the early-rung SHA crossover bug fixed by 2-bracket ZoomedSHAHPO.
+def test_zoom_sha_crossover_rescue_rosenbrock_and_lion() -> None:
+    # Verify 2-bracket ZoomedSHAHPO rescues late-converging trajectories.
     tpl_ros = get_template("rosenbrock", 0.5, "cpu", torch.float32, seed=1)
-    assert tpl_ros.task.meta.stagnation_pruning is False
+    assert tpl_ros.meta.stagnation_pruning is False
     rec_ros = evaluate_probe(
         resolve_optimizer("AdamW"),
         tpl_ros,
-        steps=tpl_ros.task.meta.default_steps,
+        steps=tpl_ros.meta.default_steps,
         hpo=ZoomedSHAHPO(),
         check_every=32,
         seed=1,
     )
-    assert rec_ros.solved is True, f"ZoomedSHAHPO v2 failed Rosenbrock crossover rescue: best={rec_ros.best_metric}"
+    assert rec_ros.solved is True, f"ZoomedSHAHPO failed Rosenbrock crossover rescue: best={rec_ros.best_metric}"
 
     pytest.importorskip("heavyball")
     tpl_ill = get_template("ill_conditioned", 0.5, "cpu", torch.float32, seed=0)
     rec_lion = evaluate_probe(
         resolve_optimizer("hb:Lion"),
         tpl_ill,
-        steps=tpl_ill.task.meta.default_steps,
+        steps=tpl_ill.meta.default_steps,
         hpo=ZoomedSHAHPO(),
         check_every=32,
         seed=0,
     )
-    assert rec_lion.solved is True, f"ZoomedSHAHPO v2 failed Lion crossover rescue: best={rec_lion.best_metric}"
+    assert rec_lion.solved is True, f"ZoomedSHAHPO failed Lion crossover rescue: best={rec_lion.best_metric}"

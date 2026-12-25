@@ -1,4 +1,4 @@
-"""Non-convex geometry tasks: shifted curved valley, matrix congruence, shifted strict saddle."""
+"""Non-convex geometry tasks: curved valley, matrix congruence, and strict saddle."""
 
 from __future__ import annotations
 

@@ -10,14 +10,14 @@ from pathlib import Path
 import torch
 
 from lightbench.runner import RunConfig, grid, run
-from lightbench.scoring import BenchmarkResult
+from lightbench.scoring import SCHEMA_VERSION, BenchmarkResult
 from lightbench.task import suite
 from lightbench.types import ProbeRecord
 
 
 def _synthetic_probe_fn(thresholds: dict[str, dict[str, float]], call_log: list[tuple[str, str, float]]):
     def _fn(candidate, template, *, steps, hpo, warm_starts, weight_decay, seed):
-        tname = template.task.meta.name
+        tname = template.meta.name
         d = template.difficulty
         call_log.append((candidate.name, tname, d))
         thr = thresholds[candidate.name][tname]
@@ -26,8 +26,8 @@ def _synthetic_probe_fn(thresholds: dict[str, dict[str, float]], call_log: list[
             candidate=candidate.name,
             axes=dict(candidate.axes),
             task=tname,
-            family=template.task.meta.family,
-            tags=tuple(sorted(template.task.meta.tags)),
+            family=template.meta.family,
+            tags=tuple(sorted(template.meta.tags)),
             seed=template.seed,
             difficulty=d,
             difficulty_desc=f"d={d:.2f}",
@@ -130,8 +130,8 @@ def test_unbounded_exponential_bracketing_and_max_d_guard(tmp_path: Path) -> Non
     assert res.statuses["AdamW"] == "pruned_separated"
     assert res.statuses["RMSprop"] == "settled"
 
-    # Incompatible older schema cache file is ignored rather than silently polluting a 3.1 run.
-    legacy = tmp_path / "old_v30.jsonl"
+    # Incompatible schema cache file is ignored rather than silently polluting a run.
+    stale_schema = tmp_path / "stale_schema.jsonl"
     old_p = _synthetic_probe_fn({"SGD": {"ill_conditioned": 0.9}}, [])(
         grid(["SGD"])[0],
         tasks.tasks[0].build_template(0.9, torch.device("cpu"), torch.float32, 0),
@@ -141,8 +141,8 @@ def test_unbounded_exponential_bracketing_and_max_d_guard(tmp_path: Path) -> Non
         weight_decay=0.0,
         seed=0,
     )
-    legacy.write_text(
-        json.dumps({"__lightbench__": "3.0", "task_meta": {"ill_conditioned": {"family": "conditioning"}}})
+    stale_schema.write_text(
+        json.dumps({"__lightbench__": "0", "task_meta": {"ill_conditioned": {"family": "conditioning"}}})
         + "\n"
         + json.dumps(old_p.to_dict())
         + "\n",
@@ -152,12 +152,12 @@ def test_unbounded_exponential_bracketing_and_max_d_guard(tmp_path: Path) -> Non
     run(
         ["SGD"],
         tasks=tasks,
-        config=RunConfig(mode="full", tol=0.2, cache_path=legacy, verbose=False),
+        config=RunConfig(mode="full", tol=0.2, cache_path=stale_schema, verbose=False),
         probe_fn=_synthetic_probe_fn({"SGD": {"ill_conditioned": 0.2}}, calls_fresh),
     )
     assert len(calls_fresh) > 0
-    loaded_fresh = BenchmarkResult.load(legacy)
-    assert loaded_fresh.schema_version == "3.1"
+    loaded_fresh = BenchmarkResult.load(stale_schema)
+    assert loaded_fresh.schema_version == SCHEMA_VERSION
     assert loaded_fresh.env["torch"] == torch.__version__
 
 
@@ -173,9 +173,9 @@ def test_non_monotone_inversion_terminates_without_loop() -> None:
         return ProbeRecord(
             candidate=candidate.name,
             axes=dict(candidate.axes),
-            task=template.task.meta.name,
-            family=template.task.meta.family,
-            tags=tuple(sorted(template.task.meta.tags)),
+            task=template.meta.name,
+            family=template.meta.family,
+            tags=tuple(sorted(template.meta.tags)),
             seed=template.seed,
             difficulty=d,
             difficulty_desc=f"d={d:.2f}",

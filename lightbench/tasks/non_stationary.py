@@ -1,4 +1,4 @@
-"""Non-stationary tracking and shifted exact delayed-gradient tasks."""
+"""Non-stationary tracking and delayed-gradient optimization tasks."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ class MovingTarget(Task):
     meta = TaskMeta(
         name="moving_target",
         family="non_stationary",
-        summary="Track a rotating 16x16 sinusoidal target under rotated κ=31.6 curvature; closure-safe EMA RMS.",
+        summary="Track a rotating 16x16 sinusoidal target under rotated κ=31.6 curvature (EMA RMS error).",
         tags=frozenset({"convex", "non_stationary", "matrix"}),
         default_steps=1024,
         cost_hint=0.8,

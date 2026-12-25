@@ -24,6 +24,8 @@ from lightbench.types import (
     normalize_precision_alias,
 )
 
+SCHEMA_VERSION = "1"
+
 
 def _mle_step_point(passes: Sequence[float], fails: Sequence[float], lo: float, hi: float) -> float:
     """Compute the 1D MLE step threshold in ``[lo, hi]`` minimizing pass/fail misclassifications."""
@@ -158,15 +160,7 @@ def _format_markdown_or_text(headers: Sequence[str], rows: Sequence[Sequence[str
 
 
 def _norm_axis_key(key: str) -> str:
-    if key == "dtype":
-        return "precision"
-    if key == "schedules":
-        return "schedule"
-    if key == "clips":
-        return "clip"
-    if key == "emas":
-        return "ema"
-    return key
+    return {"dtype": "precision", "schedules": "schedule", "clips": "clip", "emas": "ema"}.get(key, key)
 
 
 class BenchmarkResult:
@@ -179,7 +173,7 @@ class BenchmarkResult:
         task_meta: dict[str, dict[str, Any]] | None = None,
         statuses: dict[str, str] | None = None,
         candidate_axes: dict[str, dict[str, str]] | None = None,
-        schema_version: str = "3.1",
+        schema_version: str = SCHEMA_VERSION,
         env: dict[str, Any] | None = None,
         run_fingerprint: dict[str, Any] | None = None,
     ) -> None:
@@ -622,7 +616,7 @@ class BenchmarkResult:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         header = {
-            "__lightbench__": "3.1",
+            "__lightbench__": SCHEMA_VERSION,
             "env": self.env,
             "run_fingerprint": self.run_fingerprint,
             "expected_cells": [list(c) for c in self.expected_cells],
@@ -639,7 +633,7 @@ class BenchmarkResult:
 
     @classmethod
     def load(cls, *paths: str | Path) -> BenchmarkResult:
-        """Load and merge one or more LightBench 3.1 JSONL result files."""
+        """Load and merge one or more LightBench JSONL result files."""
         probes: list[ProbeRecord] = []
         expected_cells: set[CellKey] = set()
         task_meta: dict[str, dict[str, Any]] = {}
@@ -681,7 +675,7 @@ class BenchmarkResult:
                         probes.append(rec)
                         expected_cells.add((rec.candidate, rec.task, rec.seed))
                         candidate_axes.setdefault(rec.candidate, dict(rec.axes))
-        schema_ver = min(versions) if versions else "3.1"
+        schema_ver = min(versions) if versions else SCHEMA_VERSION
         return cls(
             probes,
             sorted(expected_cells),
