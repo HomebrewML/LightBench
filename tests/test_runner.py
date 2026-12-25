@@ -98,13 +98,13 @@ def test_unbounded_exponential_bracketing_and_max_d_guard(tmp_path: Path) -> Non
     assert max_d == 4.0
     thresholds = {
         "AdamW": {"ill_conditioned": 2.4},
-        "hb:Lion": {"ill_conditioned": math.inf},
+        "RMSprop": {"ill_conditioned": math.inf},
         "SGD": {"ill_conditioned": 0.2},
     }
-    # 1. Full mode: AdamW brackets 2.4 via powers of 2 and stops at relative tolerance; hb:Lion caps at max_d.
+    # 1. Full mode: AdamW brackets 2.4 via powers of 2 and stops at relative tolerance; RMSprop caps at max_d.
     calls_full: list[tuple[str, str, float]] = []
     res_full = run(
-        ["AdamW", "hb:Lion"],
+        ["AdamW", "RMSprop"],
         tasks=tasks,
         config=RunConfig(mode="full", tol=0.05, max_eval_width=0.04, verbose=False),
         probe_fn=_synthetic_probe_fn(thresholds, calls_full),
@@ -114,21 +114,21 @@ def test_unbounded_exponential_bracketing_and_max_d_guard(tmp_path: Path) -> Non
     summaries = {s.candidate: s for s in res_full.cell_summaries()}
     assert summaries["AdamW"].lo <= 2.4 <= summaries["AdamW"].hi
     assert (summaries["AdamW"].hi - summaries["AdamW"].lo) <= 0.05 * max(1.0, summaries["AdamW"].lo)
-    assert summaries["hb:Lion"].lo == max_d and summaries["hb:Lion"].hi == max_d
+    assert summaries["RMSprop"].lo == max_d and summaries["RMSprop"].hi == max_d
     assert res_full.statuses["AdamW"] == "settled"
-    assert res_full.statuses["hb:Lion"] == "settled"
+    assert res_full.statuses["RMSprop"] == "settled"
 
     # 2. Rank mode: weaker bounded candidates prune cleanly once leader climbs past them.
     calls: list[tuple[str, str, float]] = []
     res = run(
-        ["AdamW", "hb:Lion", "SGD"],
+        ["AdamW", "RMSprop", "SGD"],
         tasks=tasks,
         config=RunConfig(mode="rank", tol=0.05, max_eval_width=0.04, verbose=False),
         probe_fn=_synthetic_probe_fn(thresholds, calls),
     )
     assert res.statuses["SGD"] == "pruned_separated"
     assert res.statuses["AdamW"] == "pruned_separated"
-    assert res.statuses["hb:Lion"] == "settled"
+    assert res.statuses["RMSprop"] == "settled"
 
     # Legacy v2.1 cache file is ignored rather than silently polluting a v2.2 run.
     legacy = tmp_path / "old_v21.jsonl"
