@@ -40,11 +40,18 @@ def uniform_quantize(
 
     if block_size is not None and xf.numel() > 0:
         flat = xf.reshape(-1)
+        finite_flat = torch.isfinite(flat)
         pad = (-flat.numel()) % block_size
         if pad:
-            flat = torch.nn.functional.pad(flat, (0, pad))
-        blocks = flat.view(-1, block_size)
-        scale = blocks.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12) / levels
+            flat_p = torch.nn.functional.pad(flat, (0, pad))
+            fin_p = torch.nn.functional.pad(finite_flat, (0, pad), value=False)
+        else:
+            flat_p = flat
+            fin_p = finite_flat
+        blocks = flat_p.view(-1, block_size)
+        fin_blocks = fin_p.view(-1, block_size)
+        safe_blocks = torch.where(fin_blocks, blocks.abs(), torch.zeros_like(blocks))
+        scale = safe_blocks.amax(dim=-1, keepdim=True).clamp_min(1e-12) / levels
         scaled = blocks / scale
         if stochastic:
             u = _rand_like_cpu_safe(scaled, gen)
@@ -52,16 +59,20 @@ def uniform_quantize(
         else:
             q = torch.round(scaled)
         q = q.clamp(-levels, levels) * scale
-        return q.reshape(-1)[: xf.numel()].view_as(x).to(orig_dtype)
+        q_flat = q.reshape(-1)[: xf.numel()]
+        return torch.where(finite_flat, q_flat, flat).view_as(x).to(orig_dtype)
 
-    scale = xf.abs().amax().clamp_min(1e-12) / levels
+    finite_mask = torch.isfinite(xf)
+    absmax = torch.where(finite_mask, xf.abs(), torch.zeros_like(xf)).amax().clamp_min(1e-12)
+    scale = absmax / levels
     scaled = xf / scale
     if stochastic:
         u = _rand_like_cpu_safe(scaled, gen)
         q = torch.floor(scaled + u)
     else:
         q = torch.round(scaled)
-    return (q.clamp(-levels, levels) * scale).to(orig_dtype)
+    q_out = q.clamp(-levels, levels) * scale
+    return torch.where(finite_mask, q_out, xf).to(orig_dtype)
 
 
 def fp8_quantize(

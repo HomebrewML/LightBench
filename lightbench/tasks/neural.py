@@ -112,15 +112,15 @@ class XorMemory(Task):
 
     def _forward(self, stacked: tuple[Tensor, ...], x: Tensor) -> Tensor:
         w_ih, w_hh, b_h, w_out, b_out = stacked
-        x_proj = torch.einsum("tnf,bfk->tbnk", x, w_ih)
-        b_row = b_h.unsqueeze(1)
-        h = torch.zeros((w_ih.shape[0], x.shape[1], self.hidden), device=x.device, dtype=x.dtype)
+        h_dim = self.hidden
+        x_proj = torch.einsum("tnf,bfk->tbnk", x, w_ih) + b_h.view(1, w_ih.shape[0], 1, -1)
+        h = torch.zeros((w_ih.shape[0], x.shape[1], h_dim), device=x.device, dtype=x.dtype)
         for t in range(x.shape[0]):
-            i_r, i_z, i_n = (x_proj[t] + b_row).split(self.hidden, dim=-1)
-            h_r, h_z, h_n = torch.bmm(h, w_hh).split(self.hidden, dim=-1)
-            r = torch.sigmoid(i_r + h_r)
-            z = torch.sigmoid(i_z + h_z)
-            h = (1.0 - z) * torch.tanh(i_n + r * h_n) + z * h
+            xp = x_proj[t]
+            hp = torch.bmm(h, w_hh)
+            r, z = torch.sigmoid(xp[..., : 2 * h_dim] + hp[..., : 2 * h_dim]).chunk(2, dim=-1)
+            n = torch.tanh(xp[..., 2 * h_dim :] + r * hp[..., 2 * h_dim :])
+            h = n + z * (h - n)
         return torch.bmm(h, w_out).squeeze(-1) + b_out
 
     def sample_batch(self, step: int, gen: torch.Generator) -> tuple[Tensor, Tensor]:

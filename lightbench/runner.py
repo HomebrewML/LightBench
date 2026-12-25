@@ -407,7 +407,7 @@ def _runtime_env(device: torch.device) -> dict[str, str | None]:
             return None
 
     return {
-        "lightbench": _pkg_ver("lightbench") or "3.0.0",
+        "lightbench": _pkg_ver("lightbench") or "3.1.0",
         "python": platform.python_version(),
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
@@ -436,7 +436,7 @@ def run(
     config: RunConfig | None = None,
     probe_fn: Callable[..., ProbeRecord] | None = None,
 ) -> BenchmarkResult:
-    """Run LightBench 3.0 with global interval racing, batching, caching, transfer, and parallelism."""
+    """Run LightBench 3.1 with global interval racing, batching, caching, transfer, and parallelism."""
     cfg = config if config is not None else RunConfig()
     if cfg.mode not in ("rank", "best", "full"):
         raise ValueError(f"Unknown mode='{cfg.mode}'. Expected 'rank', 'best', or 'full'.")
@@ -493,12 +493,22 @@ def run(
     }
     needed_by_transfer: set[str] = set(transfer_sources.values())
 
+    run_fingerprint = {
+        "step_scale": float(cfg.step_scale),
+        "weight_decay": float(cfg.weight_decay),
+        "tune_weight_decay": bool(cfg.tune_weight_decay),
+        "lr_only": bool(cfg.lr_only),
+        "confirm_stochastic": bool(cfg.confirm_stochastic),
+        "max_trial_seconds": None if cfg.max_trial_seconds is None else float(cfg.max_trial_seconds),
+    }
+
     # Optional cache loading.
     cache_path = Path(cfg.cache_path) if cfg.cache_path is not None else None
     wrote_header = False
     if cache_path is not None and cache_path.exists():
         loaded = BenchmarkResult.load(cache_path)
-        if loaded.schema_version == "3.0":
+        fp_ok = loaded.run_fingerprint is None or loaded.run_fingerprint == run_fingerprint
+        if loaded.schema_version == "3.1" and fp_ok:
             for p in loaded.probes:
                 key = (p.candidate, p.task, p.seed)
                 if key in expected_set and abs(p.weight_decay - cfg.weight_decay) <= 1e-12:
@@ -508,10 +518,12 @@ def run(
             if cfg.verbose and probes:
                 print(f"[lightbench] Reused {len(probes)} cached probes from {cache_path}")
         elif cfg.verbose:
-            print(
-                f"[lightbench] Ignoring incompatible cache schema v{loaded.schema_version} "
-                f"in {cache_path} (expected 3.0); starting fresh."
+            reason = (
+                f"schema v{loaded.schema_version} (expected 3.1)"
+                if loaded.schema_version != "3.1"
+                else "incompatible run_fingerprint"
             )
+            print(f"[lightbench] Ignoring incompatible cache ({reason}) in {cache_path}; starting fresh.")
 
     cell_w = _cell_weights(expected_cells, task_map, cfg.weight_by)
     by_cand_cells: dict[str, list[CellKey]] = defaultdict(list)
@@ -532,8 +544,9 @@ def run(
     new_probes = 0
     env_info = _runtime_env(dev)
     header = {
-        "__lightbench__": "3.0",
+        "__lightbench__": "3.1",
         "env": env_info,
+        "run_fingerprint": run_fingerprint,
         "expected_cells": [list(c) for c in expected_cells],
         "candidate_axes": candidate_axes,
         "task_meta": task_meta,
@@ -754,7 +767,15 @@ def run(
                 fut.cancel()
             executor.shutdown(wait=True)
 
-    final_result = BenchmarkResult(probes, expected_cells, task_meta, statuses, candidate_axes, env=env_info)
+    final_result = BenchmarkResult(
+        probes,
+        expected_cells,
+        task_meta,
+        statuses,
+        candidate_axes,
+        env=env_info,
+        run_fingerprint=run_fingerprint,
+    )
     if cache_path is not None:
         if not wrote_header:
             final_result.save(cache_path)

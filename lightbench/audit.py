@@ -150,7 +150,7 @@ class BenchmarkAudit:
 
 
 def audit_result(
-    result: BenchmarkResult, *, redundancy_threshold: float = 0.90, agg: str = "geomean"
+    result: BenchmarkResult, *, redundancy_threshold: float = 0.90, agg: str = "geomean", p: float = 0.5
 ) -> BenchmarkAudit:
     """Compute principled reliability, discrimination, saturation, redundancy, and effective-rank metrics."""
     from lightbench.scoring import BenchmarkResult as _BR
@@ -294,11 +294,13 @@ def audit_result(
 
     single_seed_rho: float | None = None
     if n_s >= 2 and n_c >= 2:
-        gt = {r.candidate: r.score for r in result.aggregate(group_by="none", weight_by="family", agg=agg, n_boot=0)}
+        gt = {
+            r.candidate: r.score for r in result.aggregate(group_by="none", weight_by="family", agg=agg, p=p, n_boot=0)
+        }
         gt_vec = [gt[c] for c in cands]
         s_rhos: list[float] = []
         for s in seeds:
-            s_probes = [p for p in result.probes if p.seed == s]
+            s_probes = [p_rec for p_rec in result.probes if p_rec.seed == s]
             s_cells = [c for c in result.expected_cells if c[2] == s]
             r_s = _BR(
                 s_probes,
@@ -307,8 +309,12 @@ def audit_result(
                 result.statuses,
                 result.candidate_axes,
                 schema_version=result.schema_version,
+                env=result.env,
+                run_fingerprint=result.run_fingerprint,
             )
-            sc = {r.candidate: r.score for r in r_s.aggregate(group_by="none", weight_by="family", agg=agg, n_boot=0)}
+            sc = {
+                r.candidate: r.score for r in r_s.aggregate(group_by="none", weight_by="family", agg=agg, p=p, n_boot=0)
+            }
             s_rhos.append(spearman_rho(gt_vec, [sc[c] for c in cands]))
         single_seed_rho = float(np.mean(s_rhos))
 

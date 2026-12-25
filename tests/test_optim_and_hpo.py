@@ -412,7 +412,7 @@ class _SeedLuckyTask(Task):
     meta = TaskMeta(
         name="_seed_lucky_test",
         family="stochastic",
-        summary="Synthetic task that passes only on seed==0 to test held-out confirmation.",
+        summary="Synthetic task that passes only on lucky data_seed stream to test held-out confirmation.",
         default_steps=32,
         stochastic=True,
     )
@@ -422,27 +422,50 @@ class _SeedLuckyTask(Task):
         return f"d={d:.2f}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
-        self.offset = 0.0 if seed == 0 else 5.0
         super().__init__(
             difficulty, device, dtype, seed, (torch.tensor([1.0], dtype=torch.float64),), target_metric=0.5
         )
+
+    def sample_batch(self, step: int, gen: torch.Generator) -> float:
+        # Unseen confirmation data_seed (seed + 100_003) produces a large penalty on the SAME template.
+        return 0.0 if float(torch.rand((), generator=gen).item()) < 0.5 else 5.0
 
     def loss_batch(self, stacked, batch, step, state: TaskState):
         return stacked[0].squeeze(-1).square()
 
     def metric_batch(self, stacked, step, state: TaskState):
-        return stacked[0].squeeze(-1).abs() + self.offset
+        penalty = 0.0 if state.shared.get("lucky", False) else 5.0
+        return stacked[0].squeeze(-1).abs() + penalty
+
+    def new_state(self, n: int, steps: int | None = None) -> TaskState:
+        return TaskState(shared={"lucky": False})
 
 
 def test_confirm_stochastic_and_max_trial_seconds() -> None:
-    tpl = _SeedLuckyTask.build_template(0.0, torch.device("cpu"), torch.float32, seed=0)
+    # Make confirmation fail strictly when called with a different data_seed on the SAME template.
+    class _DataStreamLuckyTask(_SeedLuckyTask):
+        def loss_batch(self, stacked, batch, step, state: TaskState):
+            if step == 0:
+                state.shared["lucky"] = batch == 0.0
+            return super().loss_batch(stacked, batch, step, state)
+
+    tpl = _DataStreamLuckyTask.build_template(0.0, torch.device("cpu"), torch.float32, seed=0)
     opt = resolve_optimizer("SGD")
     fixed = FixedHPO({"lr": 0.5})
+    # Find a seed where lucky_seed < 0.5 and lucky_seed + 100_003 >= 0.5.
+    lucky_seed = next(
+        s
+        for s in range(500)
+        if float(torch.rand((), generator=lightbench.task.make_cpu_generator(s, salt=999))) < 0.5
+        and float(torch.rand((), generator=lightbench.task.make_cpu_generator(s + 100_003, salt=999))) >= 0.5
+    )
 
-    unconfirmed = evaluate_probe(opt, tpl, steps=32, hpo=fixed, check_every=8, seed=0, confirm_stochastic=False)
+    unconfirmed = evaluate_probe(
+        opt, tpl, steps=32, hpo=fixed, check_every=8, seed=lucky_seed, confirm_stochastic=False
+    )
     assert unconfirmed.solved is True
 
-    confirmed = evaluate_probe(opt, tpl, steps=32, hpo=fixed, check_every=8, seed=0, confirm_stochastic=True)
+    confirmed = evaluate_probe(opt, tpl, steps=32, hpo=fixed, check_every=8, seed=lucky_seed, confirm_stochastic=True)
     assert confirmed.solved is False
     assert confirmed.configs_solved == 0
     assert confirmed.step_evals > unconfirmed.step_evals
@@ -472,6 +495,133 @@ def test_confirm_stochastic_and_max_trial_seconds() -> None:
         max_trial_seconds=0.001,
     )
     assert rec_cap.step_evals >= 0
+
+
+def test_batch_size_scaling_confirmation_preserves_effective_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightbench import hpo as hpo_mod
+
+    seen: list[tuple[int, int, object]] = []
+    orig_init = hpo_mod.TrialEvaluator.__init__
+
+    def _spy_init(self, opt_spec, template, precision, **kwargs):
+        orig_init(self, opt_spec, template, precision, **kwargs)
+        seen.append((self.steps, self.data_seed, self.template))
+
+    monkeypatch.setattr(hpo_mod.TrialEvaluator, "__init__", _spy_init)
+    tpl = get_template("batch_size_scaling", 0.5, "cpu", torch.float32, seed=0)
+    rec = evaluate_probe(
+        resolve_optimizer("AdamW"),
+        tpl,
+        steps=1024,
+        hpo=FixedHPO({"lr": 0.1, "1mbeta1": 0.1, "1mbeta2": 0.01}),
+        check_every=32,
+        seed=0,
+        confirm_stochastic=True,
+    )
+    assert rec.solved is True
+    assert len(seen) == 2
+    assert seen[0][0] == 181 and seen[1][0] == 181
+    assert seen[1][1] == seen[0][1] + 100_003
+    assert seen[1][2] is seen[0][2]
+
+
+def test_lbfgs_batched_matches_single_on_stateful_tasks() -> None:
+    opt = resolve_optimizer("LBFGS")
+    cfgs = [{"lr": 0.01}, {"lr": 0.5}, {"lr": 1.0}]
+    for tname in ("moving_target", "stale_gradients"):
+        tpl = get_template(tname, 0.2, "cpu", torch.float32, seed=0)
+        ev_b = lightbench.TrialEvaluator(opt, tpl, resolve_precision("float32"), steps=64, check_every=32)
+        res_b = {r.config["lr"]: r for r in ev_b.evaluate(cfgs)}
+        for cfg in cfgs:
+            ev_s = lightbench.TrialEvaluator(opt, tpl, resolve_precision("float32"), steps=64, check_every=32)
+            r_s = ev_s.evaluate([cfg])[0]
+            rb = res_b[cfg["lr"]]
+            if rb.steps_run != r_s.steps_run:
+                # Another replica solved early and halted the batch; verify matched solved replicas directly.
+                assert any(r.solved and r.steps_run == rb.steps_run for r in res_b.values())
+                continue
+            if math.isfinite(r_s.best_metric):
+                assert math.isclose(rb.best_metric, r_s.best_metric, rel_tol=1e-4, abs_tol=1e-4), (
+                    f"{tname} lr={cfg['lr']}: batched={rb.best_metric} vs single={r_s.best_metric}"
+                )
+            else:
+                assert not math.isfinite(rb.best_metric)
+
+
+def test_param_quant_replica_isolation_and_nan_safety() -> None:
+    from lightbench.precision import uniform_quantize
+
+    x = torch.stack([torch.ones(4, 4), torch.full((4, 4), float("nan"))])
+    q_int8 = uniform_quantize(x, 8)
+    assert torch.isfinite(q_int8[0]).all() and torch.allclose(q_int8[0], torch.ones(4, 4), atol=0.02)
+    q_blk = uniform_quantize(x.reshape(-1), 8, block_size=8)
+    assert torch.isfinite(q_blk[:16]).all()
+
+    tpl = get_template("dense_quadratic", 0.4, "cpu", torch.float32, seed=0)
+    opt = resolve_optimizer("AdamW")
+    cfg_good = {"lr": 0.05, "1mbeta1": 0.1, "1mbeta2": 0.01}
+    cfg_bad = {"lr": 100.0, "1mbeta1": 0.1, "1mbeta2": 0.01}
+    for pname in ("weight_fp8_e4m3", "weight_int8", "weight_int4"):
+        prec = resolve_precision(pname)
+        ev_ref = lightbench.TrialEvaluator(opt, tpl, prec, steps=128, check_every=32)
+        r_ref = ev_ref.evaluate([cfg_good, cfg_good])[0]
+        ev_bad = lightbench.TrialEvaluator(opt, tpl, prec, steps=128, check_every=32)
+        r_batch = {r.config["lr"]: r.best_metric for r in ev_bad.evaluate([cfg_good, cfg_bad])}
+        assert math.isclose(r_ref.best_metric, r_batch[0.05], rel_tol=1e-5, abs_tol=1e-6), (
+            f"{pname}: ref={r_ref.best_metric} vs w/bad_sibling={r_batch[0.05]}"
+        )
+
+
+def test_sfadamw_train_mode_restored_after_evaluate() -> None:
+    pytest.importorskip("heavyball")
+    tpl = get_template("kronecker_quadratic", 0.0, "cpu", torch.float32, seed=0)
+    spec = resolve_optimizer("hb:SFAdamW")
+    cfg = {"lr": 0.05, "1mbeta1": 0.1, "1mbeta2": 0.01}
+    ev_dense = lightbench.TrialEvaluator(spec, tpl, resolve_precision("float32"), steps=32, check_every=4)
+    ev_end = lightbench.TrialEvaluator(spec, tpl, resolve_precision("float32"), steps=32, check_every=32)
+    r_dense = ev_dense.evaluate([cfg])[0]
+    r_end = ev_end.evaluate([cfg])[0]
+    assert math.isfinite(r_dense.best_metric) and math.isfinite(r_end.best_metric)
+    # Verify final step matches when mode restoration keeps train() active between eval checks.
+    assert r_dense.best_metric <= r_end.best_metric + 1e-5
+
+    # Explicitly assert train() is called after every eval() inside _evaluate().
+    calls: list[str] = []
+    orig_build = OptimizerSpec.build
+
+    def _spy_build(self, params_or_groups, **extra):
+        opt = orig_build(self, params_or_groups, **extra)
+        orig_train, orig_eval = opt.train, opt.eval
+
+        def _t(mode: bool = True):
+            calls.append("train" if mode else "eval")
+            return orig_train(mode)
+
+        def _e():
+            return orig_eval()
+
+        opt.train, opt.eval = _t, _e
+        return opt
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(OptimizerSpec, "build", _spy_build)
+        ev = lightbench.TrialEvaluator(spec, tpl, resolve_precision("float32"), steps=16, check_every=4)
+        ev.evaluate([cfg])
+    assert calls.count("eval") >= 3
+    assert calls[-1] == "train"
+
+
+def test_optuna_gp_tpe_handle_diverged_trials() -> None:
+    pytest.importorskip("optuna")
+    tpl = get_template("ill_conditioned", 0.0, "cpu", torch.float32, seed=0)
+    spec = resolve_optimizer("AdamW")
+    for sampler_name in ("gp", "tpe"):
+        hpo = OptunaHPO(sampler_name, budget=12.0)
+        sampler = hpo._make_sampler(len(spec.space), seed=0, n_trials=12)
+        n_start = getattr(sampler, "_n_startup_trials", getattr(sampler, "n_startup_trials", None))
+        assert n_start is not None and n_start < 12
+        rec = evaluate_probe(spec, tpl, steps=128, hpo=hpo, check_every=16, seed=0)
+        assert math.isfinite(rec.best_metric) and rec.progress > 0.2
 
 
 def test_lr_only_preserves_native_defaults_and_sgdm_momentum() -> None:

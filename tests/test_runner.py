@@ -130,8 +130,8 @@ def test_unbounded_exponential_bracketing_and_max_d_guard(tmp_path: Path) -> Non
     assert res.statuses["AdamW"] == "pruned_separated"
     assert res.statuses["RMSprop"] == "settled"
 
-    # Incompatible older schema cache file is ignored rather than silently polluting a 3.0 run.
-    legacy = tmp_path / "old_v22.jsonl"
+    # Incompatible older schema cache file is ignored rather than silently polluting a 3.1 run.
+    legacy = tmp_path / "old_v30.jsonl"
     old_p = _synthetic_probe_fn({"SGD": {"ill_conditioned": 0.9}}, [])(
         grid(["SGD"])[0],
         tasks.tasks[0].build_template(0.9, torch.device("cpu"), torch.float32, 0),
@@ -142,7 +142,7 @@ def test_unbounded_exponential_bracketing_and_max_d_guard(tmp_path: Path) -> Non
         seed=0,
     )
     legacy.write_text(
-        json.dumps({"__lightbench__": "2.2", "task_meta": {"ill_conditioned": {"family": "conditioning"}}})
+        json.dumps({"__lightbench__": "3.0", "task_meta": {"ill_conditioned": {"family": "conditioning"}}})
         + "\n"
         + json.dumps(old_p.to_dict())
         + "\n",
@@ -157,7 +157,7 @@ def test_unbounded_exponential_bracketing_and_max_d_guard(tmp_path: Path) -> Non
     )
     assert len(calls_fresh) > 0
     loaded_fresh = BenchmarkResult.load(legacy)
-    assert loaded_fresh.schema_version == "3.0"
+    assert loaded_fresh.schema_version == "3.1"
     assert loaded_fresh.env["torch"] == torch.__version__
 
 
@@ -245,6 +245,17 @@ def test_cache_reuse_and_status_persistence(tmp_path: Path) -> None:
         probe_fn=_synthetic_probe_fn(thresholds, calls2),
     )
     assert len(calls2) == 0
+
+    # Mismatched run_fingerprint (e.g. lr_only=True vs False) ignores incompatible cache cleanly.
+    calls3: list[tuple[str, str, float]] = []
+    res3 = run(
+        ["SGD"],
+        tasks=tasks,
+        config=RunConfig(mode="full", tol=0.1, lr_only=True, cache_path=cache, verbose=False),
+        probe_fn=_synthetic_probe_fn(thresholds, calls3),
+    )
+    assert len(calls3) > 0
+    assert res3.run_fingerprint is not None and res3.run_fingerprint["lr_only"] is True
 
 
 def test_transfer_hpo_and_parallel_workers() -> None:

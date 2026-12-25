@@ -1,4 +1,4 @@
-"""Command-line interface for LightBench 3.0."""
+"""Command-line interface for LightBench 3.1."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def _main(
         help="Show the LightBench version and exit.",
     ),
 ) -> None:
-    """LightBench 3.0 CLI."""
+    """LightBench 3.1 CLI."""
 
 
 @app.command()
@@ -47,7 +47,7 @@ def tasks(
     dtype: list[str] = typer.Option([], "--dtype", help="Require support for dtype(s)."),
     markdown: bool = typer.Option(False, "--markdown", help="Format output as Markdown."),
 ) -> None:
-    """List available LightBench 3.0 capability tasks."""
+    """List available LightBench 3.1 capability tasks."""
     s = get_suite(
         families=family or None,
         tags=tag or None,
@@ -66,7 +66,9 @@ def tasks(
 
 
 @app.command()
-def precisions() -> None:
+def precisions(
+    markdown: bool = typer.Option(False, "--markdown", help="Format output as Markdown."),
+) -> None:
     """List built-in precision, mixed-precision, stochastic-rounding, and quantization presets."""
     headers = ["Preset", "Param Dtype", "Compute Dtype", "Param Quant", "Grad Quant", "Post-Step Quant"]
     rows = []
@@ -82,11 +84,13 @@ def precisions() -> None:
                 "yes" if p.post_step_quant else "-",
             ]
         )
-    typer.echo(_format_markdown_or_text(headers, rows, False))
+    typer.echo(_format_markdown_or_text(headers, rows, markdown))
 
 
 @app.command()
-def schedules() -> None:
+def schedules(
+    markdown: bool = typer.Option(False, "--markdown", help="Format output as Markdown."),
+) -> None:
     """List built-in learning-rate schedule presets."""
     headers = ["Preset", "Warmup", "mult@0%", "mult@50%", "mult@100%"]
     rows = []
@@ -102,11 +106,13 @@ def schedules() -> None:
                 f"{s.fn(ref_steps - 1, ref_steps):.3f}",
             ]
         )
-    typer.echo(_format_markdown_or_text(headers, rows, False))
+    typer.echo(_format_markdown_or_text(headers, rows, markdown))
 
 
 @app.command()
-def modifiers() -> None:
+def modifiers(
+    markdown: bool = typer.Option(False, "--markdown", help="Format output as Markdown."),
+) -> None:
     """List built-in gradient clipping and weight-averaging (EMA/SWA) presets."""
     headers = ["Axis", "Preset", "Description"]
     rows = []
@@ -116,7 +122,7 @@ def modifiers() -> None:
     for name in available_emas():
         e = resolve_ema(name)
         rows.append(["ema", e.name, e.description])
-    typer.echo(_format_markdown_or_text(headers, rows, False))
+    typer.echo(_format_markdown_or_text(headers, rows, markdown))
 
 
 @app.command()
@@ -195,7 +201,7 @@ def run(
     markdown: bool = typer.Option(False, "--markdown", help="Format tables as Markdown."),
     quiet: bool = typer.Option(False, "--quiet", help="Suppress per-probe progress lines."),
 ) -> None:
-    """Run LightBench 3.0 across optimizers, HPO algorithms, precisions, and storage modes."""
+    """Run LightBench 3.1 across optimizers, HPO algorithms, precisions, and storage modes."""
     eff_precisions = precision or dtype or ["float32"]
     req_dtypes = set()
     for prec in eff_precisions:
@@ -257,7 +263,7 @@ def run(
 
 @app.command()
 def report(
-    files: list[Path] = typer.Argument(..., help="One or more LightBench 3.0 JSONL files."),
+    files: list[Path] = typer.Argument(..., help="One or more LightBench 3.1 JSONL files."),
     candidate: list[str] = typer.Option([], "--candidate", help="Filter to candidate label(s)."),
     opt: list[str] = typer.Option([], "--opt", help="Filter to optimizer name(s)."),
     hpo: list[str] = typer.Option([], "--hpo", help="Filter to HPO name(s)."),
@@ -317,11 +323,16 @@ def report(
 
 @app.command()
 def audit(
-    files: list[Path] = typer.Argument(..., help="One or more LightBench 3.0 JSONL files."),
+    files: list[Path] = typer.Argument(..., help="One or more LightBench 3.1 JSONL files."),
     candidate: list[str] = typer.Option([], "--candidate", help="Filter to candidate label(s)."),
     opt: list[str] = typer.Option([], "--opt", help="Filter to optimizer name(s)."),
+    hpo: list[str] = typer.Option([], "--hpo", help="Filter to HPO name(s)."),
     precision: list[str] = typer.Option([], "--precision", help="Filter to precision preset(s)."),
     dtype: list[str] = typer.Option([], "--dtype", help="Alias for --precision."),
+    storage: list[str] = typer.Option([], "--storage", help="Filter to storage mode(s)."),
+    schedule: list[str] = typer.Option([], "--schedule", help="Filter to LR schedule preset(s)."),
+    clip: list[str] = typer.Option([], "--clip", help="Filter to gradient clipping preset(s)."),
+    ema: list[str] = typer.Option([], "--ema", help="Filter to weight-averaging preset(s)."),
     family: list[str] = typer.Option([], "--family", help="Filter to family/families."),
     tag: list[str] = typer.Option([], "--tag", help="Require tag(s)."),
     redundancy_threshold: float = typer.Option(
@@ -330,6 +341,7 @@ def audit(
     agg: str = typer.Option(
         "geomean", "--agg", help="Aggregation for single-seed rank stability: geomean | mean | pmean."
     ),
+    p: float = typer.Option(0.5, "--p", help="Power exponent when --agg pmean."),
     markdown: bool = typer.Option(False, "--markdown", help="Format audit table as Markdown."),
 ) -> None:
     """Audit benchmark reliability (ICC, SNR), saturation, redundancy, and effective rank."""
@@ -337,9 +349,14 @@ def audit(
     res = BenchmarkResult.load(*files).filter(
         candidates=candidate or None,
         optimizers=opt or None,
+        hpos=hpo or None,
         precisions=eff_prec,
+        storages=storage or None,
+        schedules=schedule or None,
+        clips=clip or None,
+        emas=ema or None,
         families=family or None,
         tags=tag or None,
     )
-    report_obj = res.audit(redundancy_threshold=redundancy_threshold, agg=agg)
+    report_obj = res.audit(redundancy_threshold=redundancy_threshold, agg=agg, p=p)
     typer.echo(report_obj.format_report(markdown=markdown))

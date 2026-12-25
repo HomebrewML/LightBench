@@ -124,7 +124,7 @@ class LayerScale(Task):
     meta = TaskMeta(
         name="layer_scale",
         family="conditioning",
-        summary="Four shifted mixed 2D/1D parameter tensors with multi-decade curvature differences; worst-layer RMS.",
+        summary="Four shifted mixed-shape 2D matrix layers with cross-layer scale ratios (1e1..1e9) and growing rotated within-layer curvature (κ=1e1..1e4); worst-layer RMS.",
         tags=frozenset({"convex", "deterministic", "multi_layer", "matrix"}),
         default_steps=1024,
         cost_hint=0.7,
@@ -133,22 +133,30 @@ class LayerScale(Task):
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"ratio=1e{1.0 + 12.0 * d:.1f}"
+        return f"ratio=1e{1.0 + 8.0 * d:.1f},κ_in=1e{1.0 + 3.0 * d:.1f}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
-        exp = 1.0 + 12.0 * difficulty
+        exp = 1.0 + 8.0 * difficulty
+        k_in_half = 0.5 + 1.5 * difficulty
         gen = make_cpu_generator(seed, salt=3)
-        shapes = ((32, 32), (64, 16), (16, 64), (64,))
+        shapes = ((32, 32), (48, 8), (8, 48), (16, 16))
         stars = tuple(nonzero_optimum(s, gen) for s in shapes)
         params = tuple(st + torch.randn(s, generator=gen, dtype=torch.float64) for st, s in zip(stars, shapes))
         self.stars = tuple(st.to(device=device, dtype=dtype) for st in stars)
         self.scales = tuple(10.0 ** (-exp * k / 3.0) for k in range(4))
+        mats: list[Tensor] = []
+        for s in shapes:
+            d0 = s[0]
+            q, _ = torch.linalg.qr(torch.randn(d0, d0, generator=gen, dtype=torch.float64))
+            eigs = torch.logspace(0.0, -k_in_half, d0, dtype=torch.float64)
+            mats.append((q @ torch.diag(eigs) @ q.T).to(device=device, dtype=dtype))
+        self.a_mats = tuple(mats)
         super().__init__(difficulty, device, dtype, seed, params, target_metric=1e-2)
 
     def loss_batch(self, stacked: tuple[Tensor, ...], batch: object, step: int, state: TaskState) -> Tensor:
         losses = [
-            s * (p - st.unsqueeze(0)).flatten(1).square().mean(dim=-1)
-            for s, p, st in zip(self.scales, stacked, self.stars)
+            s * torch.matmul(a, p - st.unsqueeze(0)).square().mean(dim=(-1, -2))
+            for s, a, p, st in zip(self.scales, self.a_mats, stacked, self.stars)
         ]
         return 0.25 * sum(losses[1:], losses[0])
 
@@ -214,8 +222,8 @@ class PrecisionSwamping(Task):
     meta = TaskMeta(
         name="precision_swamping",
         family="conditioning",
-        summary="Rotated 64D quadratic shifted to bf16-exact x*∈[8,12] exposing RTN rounding swamping.",
-        tags=frozenset({"convex", "deterministic", "precision", "vector"}),
+        summary="Rotated 8x8 matrix quartic flat-basin shifted to bf16-exact w*∈[8,12] exposing RTN rounding swamping.",
+        tags=frozenset({"convex", "deterministic", "precision", "matrix"}),
         default_steps=1536,
         cost_hint=0.6,
         max_d=4.0,
@@ -223,23 +231,29 @@ class PrecisionSwamping(Task):
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"κ={10.0 ** (1.0 + 7.0 * d):.1e}"
+        return f"κ={10.0 ** (6.0 * d):.1e}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
-        dim = 64
-        self.kappa = 10.0 ** (1.0 + 7.0 * difficulty)
+        self.dim = 8
+        n = self.dim * self.dim
+        self.kappa = 10.0 ** (6.0 * difficulty)
         gen = make_cpu_generator(seed, salt=50)
-        q, _ = torch.linalg.qr(torch.randn(dim, dim, generator=gen, dtype=torch.float64))
+        q, _ = torch.linalg.qr(torch.randn(n, n, generator=gen, dtype=torch.float64))
         self.q_mat = q.to(device=device, dtype=dtype)
-        self.lam = (self.kappa ** (-torch.linspace(0.0, 1.0, dim, dtype=torch.float64))).to(device=device, dtype=dtype)
-        x_star = (8.0 + 4.0 * torch.rand(dim, generator=gen, dtype=torch.float64)).to(torch.bfloat16).to(torch.float64)
-        self.x_star = x_star.to(device=device, dtype=dtype)
-        x0 = x_star + torch.randn(dim, generator=gen, dtype=torch.float64)
-        super().__init__(difficulty, device, dtype, seed, (x0,), target_metric=0.05)
+        self.lam = (self.kappa ** (-torch.linspace(0.0, 1.0, n, dtype=torch.float64))).to(device=device, dtype=dtype)
+        w_star = (
+            (8.0 + 4.0 * torch.rand((self.dim, self.dim), generator=gen, dtype=torch.float64))
+            .to(torch.bfloat16)
+            .to(torch.float64)
+        )
+        self.w_star = w_star.to(device=device, dtype=dtype)
+        w0 = w_star + torch.randn((self.dim, self.dim), generator=gen, dtype=torch.float64)
+        super().__init__(difficulty, device, dtype, seed, (w0,), target_metric=0.05)
 
     def loss_batch(self, stacked: tuple[Tensor, ...], batch: object, step: int, state: TaskState) -> Tensor:
-        diff = (stacked[0] - self.x_star) @ self.q_mat
-        return (diff.square() * self.lam).mean(dim=-1)
+        diff = (stacked[0] - self.w_star.unsqueeze(0)).flatten(1) @ self.q_mat
+        sq = diff.square()
+        return (0.25 * (sq * sq) * self.lam).mean(dim=-1)
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
-        return rms(stacked[0] - self.x_star)
+        return rms(stacked[0] - self.w_star.unsqueeze(0))
