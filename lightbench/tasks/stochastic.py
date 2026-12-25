@@ -88,7 +88,7 @@ class HeavyTailNoise(Task):
 
     def sample_batch(self, step: int, gen: torch.Generator) -> Tensor:
         z = torch.randn((self.dim, self.dim), generator=gen, dtype=torch.float32)
-        df_lo = max(1, int(math.floor(self.df)))
+        df_lo = max(1, math.floor(self.df))
         df_hi = df_lo + 1
         frac = self.df - float(df_lo)
         chi_draws = torch.randn((df_hi, self.dim, self.dim), generator=gen, dtype=torch.float32).square()

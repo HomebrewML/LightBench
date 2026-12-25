@@ -864,31 +864,37 @@ class ZoomedSHAHPO(HPO):
         if warm_n > 0:
             res = evaluator.run_halving(_sample_warm(warm_starts, warm_n, space, seed + 101), rung_fracs=warm_fracs)
             anchors.extend(res[:4])
-        if not evaluator.solved and explore_n > 0:
-            if evaluator.remaining_step_evals is None or evaluator.remaining_step_evals > 0:
-                res = evaluator.run_halving(_sample_sobol(explore_n, space, seed + 202), rung_fracs=explore_fracs)
-                anchors.extend(res[:4])
-        if not evaluator.solved and phase2_n > 0:
-            if evaluator.remaining_step_evals is None or evaluator.remaining_step_evals > 0:
-                anchors.sort(key=lambda r: (not r.solved, r.best_metric))
-                top_cfgs = [r.config for r in anchors if math.isfinite(r.best_metric)][:2]
+        if (
+            not evaluator.solved
+            and explore_n > 0
+            and (evaluator.remaining_step_evals is None or evaluator.remaining_step_evals > 0)
+        ):
+            res = evaluator.run_halving(_sample_sobol(explore_n, space, seed + 202), rung_fracs=explore_fracs)
+            anchors.extend(res[:4])
+        if (
+            not evaluator.solved
+            and phase2_n > 0
+            and (evaluator.remaining_step_evals is None or evaluator.remaining_step_evals > 0)
+        ):
+            anchors.sort(key=lambda r: (not r.solved, r.best_metric))
+            top_cfgs = [r.config for r in anchors if math.isfinite(r.best_metric)][:2]
 
-                p2_cfgs: list[dict[str, float]] = []
-                if top_cfgs:
-                    max_backoff = min(3, max(1, phase2_n // 3))
-                    p2_cfgs.extend(_sample_lr_backoff(top_cfgs[0], space)[:max_backoff])
+            p2_cfgs: list[dict[str, float]] = []
+            if top_cfgs:
+                max_backoff = min(3, max(1, phase2_n // 3))
+                p2_cfgs.extend(_sample_lr_backoff(top_cfgs[0], space)[:max_backoff])
 
-                rem_p2 = max(0, phase2_n - len(p2_cfgs))
-                safety_n = max(1, math.ceil(rem_p2 * 0.5)) if rem_p2 > 0 else 0
-                local_n = max(0, rem_p2 - safety_n)
-                if top_cfgs and local_n > 0 and evaluator.best_progress >= self.min_zoom_progress:
-                    p2_cfgs.extend(_sample_zoom(top_cfgs, local_n, space, seed + 303, radius=0.18))
-                else:
-                    safety_n += local_n
-                if safety_n > 0:
-                    p2_cfgs.extend(_sample_sobol(safety_n, space, seed + 409))
-                if p2_cfgs:
-                    evaluator.run_halving(p2_cfgs[:phase2_n], rung_fracs=cons_fracs)
+            rem_p2 = max(0, phase2_n - len(p2_cfgs))
+            safety_n = max(1, math.ceil(rem_p2 * 0.5)) if rem_p2 > 0 else 0
+            local_n = max(0, rem_p2 - safety_n)
+            if top_cfgs and local_n > 0 and evaluator.best_progress >= self.min_zoom_progress:
+                p2_cfgs.extend(_sample_zoom(top_cfgs, local_n, space, seed + 303, radius=0.18))
+            else:
+                safety_n += local_n
+            if safety_n > 0:
+                p2_cfgs.extend(_sample_sobol(safety_n, space, seed + 409))
+            if p2_cfgs:
+                evaluator.run_halving(p2_cfgs[:phase2_n], rung_fracs=cons_fracs)
 
 
 class SuccessiveHalvingHPO(HPO):
@@ -1182,7 +1188,7 @@ def evaluate_probe(
 
     eff_steps = max(1, int(template.effective_steps(int(steps))))
     eff_check = hpo.check_every if isinstance(hpo, HPOConfig) else check_every
-    max_evals = int(round(hpo_obj.budget * eff_steps)) if hpo_obj.budget is not None else None
+    max_evals = round(hpo_obj.budget * eff_steps) if hpo_obj.budget is not None else None
     space = opt_spec.active_space(template.init_params)
 
     if not math.isfinite(template.init_metric) or any(not torch.isfinite(p).all() for p in template.init_params):

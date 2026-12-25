@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 from collections import defaultdict
@@ -25,9 +26,9 @@ from lightbench.types import (
 
 def _mle_step_point(passes: Sequence[float], fails: Sequence[float], lo: float, hi: float) -> float:
     """Compute the 1D MLE step threshold in ``[lo, hi]`` minimizing pass/fail misclassifications."""
-    xs = sorted(set([lo, hi, *(d for d in passes if lo <= d <= hi), *(d for d in fails if lo <= d <= hi)]))
+    xs = sorted({lo, hi, *(d for d in passes if lo <= d <= hi), *(d for d in fails if lo <= d <= hi)})
     cands: list[float] = [lo, hi]
-    for a, b in zip(xs, xs[1:]):
+    for a, b in itertools.pairwise(xs):
         cands.append(0.5 * (a + b))
     best_err = None
     good: list[float] = []

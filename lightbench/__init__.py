@@ -12,8 +12,8 @@ try:
 except PackageNotFoundError:
     __version__ = "2.2.0"
 
-from lightbench.audit import BenchmarkAudit, TaskAudit, audit_result  # noqa: E402
-from lightbench.hpo import (  # noqa: E402
+from lightbench.audit import BenchmarkAudit, TaskAudit, audit_result
+from lightbench.hpo import (
     HPO,
     FixedHPO,
     HPOConfig,
@@ -29,7 +29,7 @@ from lightbench.hpo import (  # noqa: E402
     evaluate_probe,
     resolve_hpo,
 )
-from lightbench.modifiers import (  # noqa: E402
+from lightbench.modifiers import (
     ClipSpec,
     EMASpec,
     available_clips,
@@ -37,8 +37,8 @@ from lightbench.modifiers import (  # noqa: E402
     resolve_clip,
     resolve_ema,
 )
-from lightbench.optim import OptimizerSpec, normalize_storage, resolve_optimizer, storage_kwargs  # noqa: E402
-from lightbench.precision import (  # noqa: E402
+from lightbench.optim import OptimizerSpec, normalize_storage, resolve_optimizer, storage_kwargs
+from lightbench.precision import (
     PrecisionSpec,
     available_precisions,
     float_stochastic_round,
@@ -46,10 +46,10 @@ from lightbench.precision import (  # noqa: E402
     resolve_precision,
     uniform_quantize,
 )
-from lightbench.runner import RunConfig, grid, run  # noqa: E402
-from lightbench.schedule import ScheduleSpec, available_schedules, resolve_schedule  # noqa: E402
-from lightbench.scoring import BenchmarkResult, cell_bracket  # noqa: E402
-from lightbench.task import (  # noqa: E402
+from lightbench.runner import RunConfig, grid, run
+from lightbench.schedule import ScheduleSpec, available_schedules, resolve_schedule
+from lightbench.scoring import BenchmarkResult, cell_bracket
+from lightbench.task import (
     BatchedTemplate,
     Task,
     TaskState,
@@ -59,7 +59,7 @@ from lightbench.task import (  # noqa: E402
     register,
     suite,
 )
-from lightbench.types import (  # noqa: E402
+from lightbench.types import (
     ALL_DTYPES,
     Candidate,
     CellKey,
@@ -75,6 +75,7 @@ from lightbench.types import (  # noqa: E402
 
 __all__ = [
     "ALL_DTYPES",
+    "HPO",
     "BatchedTemplate",
     "BenchmarkAudit",
     "BenchmarkResult",
@@ -84,7 +85,6 @@ __all__ = [
     "ClipSpec",
     "EMASpec",
     "FixedHPO",
-    "HPO",
     "HPOConfig",
     "HyperbandHPO",
     "OptimizerSpec",

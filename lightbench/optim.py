@@ -105,9 +105,9 @@ def _infer_space(
     else:
         if any(k in param_names and k not in fixed_kwargs for k in ("beta1", "beta", "momentum")):
             dims.append(SpaceDim("1mbeta1", 1e-3, 1.0, log=True))
-        if "beta2" in param_names and "beta2" not in fixed_kwargs:
-            dims.append(SpaceDim("1mbeta2", 1e-5, 1.0, log=True))
-        elif "alpha" in param_names and "alpha" not in fixed_kwargs and _alpha_is_smoothing(defaults):
+        if ("beta2" in param_names and "beta2" not in fixed_kwargs) or (
+            "alpha" in param_names and "alpha" not in fixed_kwargs and _alpha_is_smoothing(defaults)
+        ):
             dims.append(SpaceDim("1mbeta2", 1e-5, 1.0, log=True))
 
     if "beta3" in param_names and "beta3" not in fixed_kwargs:
@@ -134,7 +134,7 @@ def _infer_space(
 
 def _detect_closure(factory: Callable[..., Any], name: str, defaults: dict[str, Any]) -> bool:
     lname = name.lower()
-    if lname.endswith("lbfgs") or "msam" in lname or lname == "sam" or lname.endswith(":sam"):
+    if lname.endswith(("lbfgs", ":sam")) or "msam" in lname or lname == "sam":
         return True
     if defaults.get("hessian_approx") is True:
         return True
@@ -212,7 +212,7 @@ class OptimizerSpec:
                     active_keys.update(recipe.then.defaults.keys())
                 if else_hit and hasattr(recipe.otherwise, "defaults"):
                     active_keys.update(recipe.otherwise.defaults.keys())
-            except Exception:
+            except (AttributeError, RuntimeError, TypeError, ValueError):
                 active_keys = None
 
         out: list[SpaceDim] = []
