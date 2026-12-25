@@ -196,6 +196,7 @@ class TrialEvaluator:
         self.schedule = resolve_schedule(schedule) if schedule is not None else resolve_schedule("constant")
         self.clip = resolve_clip(clip) if clip is not None else resolve_clip("none")
         self.ema = resolve_ema(ema) if ema is not None else resolve_ema("none")
+        self._raw_steps = int(steps)
         self.steps = max(1, int(template.effective_steps(int(steps))))
         self.weight_decay = float(weight_decay)
         self.data_seed = int(data_seed)
@@ -215,7 +216,6 @@ class TrialEvaluator:
         self.best_hparams: dict[str, float] = {}
         self.history: list[TrialResult] = []
         self._run_counter = 0
-        self._confirm_attempts = 0
         self._start_time = time.perf_counter()
 
     @property
@@ -237,7 +237,7 @@ class TrialEvaluator:
         for p in stacked:
             t = p.to(dtype=cdtype) if p.dtype != cdtype else p
             if pquant is not None:
-                q = pquant(t, qgen)
+                q = torch.stack([pquant(t[i], qgen) for i in range(t.shape[0])], dim=0)
                 t = t + (q - t).detach()
             out.append(t)
         return tuple(out)
@@ -336,6 +336,7 @@ class TrialEvaluator:
         streak = [0] * n_cfg
         confirmed_solved_ids: set[int] = set()
         rejected_confirm_ids: set[int] = set()
+        confirm_attempts = 0
 
         use_ema = self.ema.name != "none"
         swa_start = int(steps * self.ema.swa_start_frac) if self.ema.swa_start_frac is not None else 0
@@ -592,14 +593,23 @@ class TrialEvaluator:
                         _toggle_opt_mode(o, "eval")
 
             n_params = len(replicas[active_ids[0]])
-            with torch.no_grad():
-                stacked = tuple(
-                    torch.stack([_eval_tensor(idx, k) for idx in active_ids], dim=0) for k in range(n_params)
-                )
-                fwd = self._prepare_forward_params(stacked, qgen)
-                metrics = (
-                    self.template.metric_batch(fwd, step_num, state).detach().to(dtype=torch.float64, device="cpu")
-                )
+            try:
+                with torch.no_grad():
+                    stacked = tuple(
+                        torch.stack([_eval_tensor(idx, k) for idx in active_ids], dim=0) for k in range(n_params)
+                    )
+                    fwd = self._prepare_forward_params(stacked, qgen)
+                    metrics = (
+                        self.template.metric_batch(fwd, step_num, state).detach().to(dtype=torch.float64, device="cpu")
+                    )
+            finally:
+                if opt_single is not None:
+                    _toggle_opt_mode(opt_single, "train")
+                elif opts_list is not None:
+                    for idx in active_ids:
+                        o = opts_list[idx]
+                        if o is not None:
+                            _toggle_opt_mode(o, "train")
 
             alive = [True] * len(active_ids)
             passed: list[tuple[float, int]] = []
@@ -618,8 +628,6 @@ class TrialEvaluator:
                     streak[idx] = 0
                 best_metrics[idx] = min(best_metrics[idx], m)
 
-            if opt_single is not None:
-                _toggle_opt_mode(opt_single, "train")
             passed.sort(key=lambda item: item[0])
             return [idx for _m, idx in passed], alive
 
@@ -675,29 +683,28 @@ class TrialEvaluator:
                     solved_here = True
                     break
                 for idx in passed_ids:
-                    if idx in rejected_confirm_ids or self._confirm_attempts >= 4:
+                    if idx in rejected_confirm_ids or confirm_attempts >= 4:
                         continue
-                    self._confirm_attempts += 1
-                    confirm_tpl = self.template.task.build_template(
-                        self.template.difficulty,
-                        self.template.device,
-                        self.template.dtype,
-                        seed=self.template.seed + 100_003,
+                    confirm_attempts += 1
+                    rem_sec = (
+                        max(0.0, self.max_trial_seconds - (time.perf_counter() - self._start_time))
+                        if self.max_trial_seconds is not None
+                        else None
                     )
                     confirm_ev = TrialEvaluator(
                         self.opt_spec,
-                        confirm_tpl,
+                        self.template,
                         self.precision,
                         schedule=self.schedule,
                         clip=self.clip,
                         ema=self.ema,
-                        steps=self.steps,
+                        steps=self._raw_steps,
                         weight_decay=self.weight_decay,
                         data_seed=self.data_seed + 100_003,
                         check_every=self.check_every,
                         max_step_evals=None,
                         confirm_stochastic=False,
-                        max_trial_seconds=self.max_trial_seconds,
+                        max_trial_seconds=rem_sec,
                     )
                     confirm_ev.evaluate([configs[idx]], max_steps=steps)
                     self.total_step_evals += confirm_ev.total_step_evals
@@ -1012,18 +1019,19 @@ class OptunaHPO(HPO):
         self.name = name or self.sampler
         self.budget = budget
 
-    def _make_sampler(self, dim: int, seed: int) -> Any:
+    def _make_sampler(self, dim: int, seed: int, n_trials: int) -> Any:
         import optuna
 
         optuna.logging.set_verbosity(optuna.logging.WARNING)
+        n_startup = max(2, min(10, n_trials // 3))
         if self.sampler == "tpe":
-            return optuna.samplers.TPESampler(seed=seed, multivariate=True)
+            return optuna.samplers.TPESampler(seed=seed, multivariate=True, n_startup_trials=n_startup)
         if self.sampler == "cmaes":
             if dim < 2:
-                return optuna.samplers.TPESampler(seed=seed)
+                return optuna.samplers.TPESampler(seed=seed, n_startup_trials=n_startup)
             return optuna.samplers.CmaEsSampler(seed=seed)
         if self.sampler == "gp":
-            return optuna.samplers.GPSampler(seed=seed)
+            return optuna.samplers.GPSampler(seed=seed, n_startup_trials=n_startup)
         raise ValueError(f"Unknown Optuna sampler '{self.sampler}'. Expected 'tpe', 'cmaes', or 'gp'.")
 
     def search(
@@ -1037,12 +1045,16 @@ class OptunaHPO(HPO):
         import optuna
 
         n_trials = max(1, round(self.budget))
-        study = optuna.create_study(direction="minimize", sampler=self._make_sampler(len(space), seed & 0x7FFF_FFFF))
+        study = optuna.create_study(
+            direction="minimize", sampler=self._make_sampler(len(space), seed & 0x7FFF_FFFF, n_trials)
+        )
         if warm_starts:
             best = warm_starts[0]
             enq = {d.name: d.encode(best.get(d.name, d.decode(0.5))) for d in space}
             study.enqueue_trial(enq)
 
+        cap = max(evaluator.template.init_metric * 1e4, 1e6)
+        div_val = math.log(cap) + 2.0
         for _ in range(n_trials):
             if evaluator.solved:
                 break
@@ -1054,7 +1066,7 @@ class OptunaHPO(HPO):
             if not res:
                 break
             m = res[0].best_metric
-            val = float(m) if math.isfinite(m) else 1e30
+            val = math.log(max(min(float(m), cap), 1e-12)) if math.isfinite(m) else div_val
             study.tell(trial, val)
 
 

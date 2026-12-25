@@ -13,10 +13,10 @@ runner = CliRunner()
 
 
 def test_cli_version() -> None:
-    assert lightbench.__version__ == "3.0.0"
+    assert lightbench.__version__ == "3.1.0"
     res = runner.invoke(app, ["--version"])
     assert res.exit_code == 0, res.stdout
-    assert "3.0.0" in res.stdout
+    assert "3.1.0" in res.stdout
 
 
 def test_cli_tasks_and_precisions() -> None:
@@ -26,19 +26,19 @@ def test_cli_tasks_and_precisions() -> None:
     assert "dense_quadratic" in res.stdout
     assert "rosenbrock" not in res.stdout
 
-    pres = runner.invoke(app, ["precisions"])
+    pres = runner.invoke(app, ["precisions", "--markdown"])
     assert pres.exit_code == 0, pres.stdout
-    assert "amp_bf16" in pres.stdout
+    assert "amp_bf16" in pres.stdout and "|" in pres.stdout
     assert "grad_fp8_e4m3" in pres.stdout
 
-    scheds = runner.invoke(app, ["schedules"])
+    scheds = runner.invoke(app, ["schedules", "--markdown"])
     assert scheds.exit_code == 0, scheds.stdout
-    assert "cosine" in scheds.stdout
+    assert "cosine" in scheds.stdout and "|" in scheds.stdout
     assert "wsd" in scheds.stdout
 
-    mods = runner.invoke(app, ["modifiers"])
+    mods = runner.invoke(app, ["modifiers", "--markdown"])
     assert mods.exit_code == 0, mods.stdout
-    assert "norm1" in mods.stdout
+    assert "norm1" in mods.stdout and "|" in mods.stdout
     assert "agc" in mods.stdout
     assert "ema99" in mods.stdout
     assert "swa" in mods.stdout
@@ -156,7 +156,10 @@ def test_cli_run_and_report_multi_axis(tmp_path: Path) -> None:
         ],
     )
     assert res_lr.exit_code == 0, res_lr.stdout
-    aud = runner.invoke(app, ["audit", str(out_lr), "--agg", "mean", "--markdown"])
+    aud = runner.invoke(
+        app,
+        ["audit", str(out_lr), "--storage", "fp32", "--hpo", "sobol", "--agg", "pmean", "--p", "0.5", "--markdown"],
+    )
     assert aud.exit_code == 0, aud.stdout
     assert "ill_conditioned" in aud.stdout and "Suite Summary" in aud.stdout
 

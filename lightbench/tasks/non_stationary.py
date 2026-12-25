@@ -51,7 +51,12 @@ class MovingTarget(Task):
     def new_state(self, n: int, steps: int | None = None) -> TaskState:
         with torch.no_grad():
             err0 = (self.init_params[0].float() - self._target(0).float()).square().mean().sqrt()
-        return TaskState(tensors={"ema_err": err0.repeat(n).clone()}, shared={"last_step": -1})
+        return TaskState(
+            tensors={
+                "ema_err": err0.repeat(n).clone(),
+                "last_step": torch.full((n,), -1, dtype=torch.long, device=self.device),
+            }
+        )
 
     def _target(self, step: int) -> Tensor:
         return (self.amp * torch.sin(self.phi0 + self.omega * float(step))).to(dtype=self.dtype)
@@ -62,11 +67,15 @@ class MovingTarget(Task):
         with torch.no_grad():
             if (
                 "ema_err" in state.tensors
+                and "last_step" in state.tensors
                 and state.tensors["ema_err"].shape[0] == w.shape[0]
-                and state.shared.get("last_step", -1) != step
             ):
-                state.tensors["ema_err"] = 0.85 * state.tensors["ema_err"] + 0.15 * rms(diff.detach().float())
-                state.shared["last_step"] = step
+                ls = state.tensors["last_step"]
+                mask = ls != step
+                if bool(mask.any()):
+                    new_ema = 0.85 * state.tensors["ema_err"] + 0.15 * rms(diff.detach().float())
+                    state.tensors["ema_err"] = torch.where(mask, new_ema, state.tensors["ema_err"])
+                    ls.masked_fill_(mask, step)
         return torch.matmul(self.a_mat, diff).square().mean(dim=(-1, -2))
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
@@ -104,11 +113,12 @@ class StaleGradients(Task):
 
     def new_state(self, n: int, steps: int | None = None) -> TaskState:
         eff_steps = steps if steps is not None else self.meta.default_steps
+        ls = torch.full((n,), -1, dtype=torch.long, device=self.device)
         if self.delay >= eff_steps:
             ring = self.init_params[0].view(1, 1, self.dim, self.dim).expand(n, 1, self.dim, self.dim).clone()
-            return TaskState(tensors={"ring": ring}, shared={"last_step": -1, "frozen": True})
+            return TaskState(tensors={"ring": ring, "last_step": ls}, shared={"frozen": True})
         ring = self.init_params[0].view(1, 1, self.dim, self.dim).expand(n, self.delay + 1, self.dim, self.dim).clone()
-        return TaskState(tensors={"ring": ring}, shared={"last_step": -1, "frozen": False})
+        return TaskState(tensors={"ring": ring, "last_step": ls}, shared={"frozen": False})
 
     def loss_batch(self, stacked: tuple[Tensor, ...], batch: object, step: int, state: TaskState) -> Tensor:
         w = stacked[0]
@@ -118,9 +128,11 @@ class StaleGradients(Task):
             if state.shared.get("frozen", False):
                 prev_w = ring[:, 0]
             else:
-                if state.shared.get("last_step", -1) != step:
-                    ring[:, step % buf_len, :, :] = w.detach()
-                    state.shared["last_step"] = step
+                ls = state.tensors["last_step"]
+                mask = ls != step
+                if bool(mask.any()):
+                    ring[mask, step % buf_len] = w.detach()[mask]
+                    ls.masked_fill_(mask, step)
                 prev_w = ring[:, (step - self.delay) % buf_len]
             g_stale = (2.0 / float(self.dim * self.dim)) * self.c.unsqueeze(0) * (prev_w - self.w_star.unsqueeze(0))
         return (w * g_stale).sum(dim=(-1, -2))

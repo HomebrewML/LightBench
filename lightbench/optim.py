@@ -11,7 +11,7 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from lightbench.types import SpaceDim, dtype_name, resolve_dtype
+from lightbench.types import SpaceDim
 
 _STORAGE_ALIASES: dict[str, str] = {
     "fp32": "float32",
@@ -599,6 +599,5 @@ def resolve_optimizer(
 
     raise ValueError(
         f"Unknown optimizer '{label}'. Provide a torch.optim name, HeavyBall 4.0 name, "
-        f"'torch:Class' / 'hb:Class' / 'module:Class' path, or OptimizerSpec "
-        f"(available dtypes: {dtype_name(resolve_dtype('fp32'))} etc.)."
+        f"'torch:Class' / 'hb:Class' / 'module:Class' path, or OptimizerSpec."
     )

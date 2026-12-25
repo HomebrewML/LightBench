@@ -2,6 +2,30 @@
 
 All notable changes to LightBench are documented in this file.
 
+## [3.1.0] - 2026-12-25
+
+### Fixed
+- **Same-template confirmation & `BatchSizeScaling` step bug (`lightbench/hpo.py`)**: `confirm_stochastic` now re-runs passing configs on the **same problem template** with an unseen `data_seed + 100_003` (instead of constructing a second random model initialization), passes `_raw_steps` so `BatchSizeScaling.effective_steps()` is applied once instead of squared (`181 -> 32`), carries remaining `max_trial_seconds` into confirmation, and scopes `confirm_attempts` per `_execute_eager` phase.
+- **Closure-based stateful batching (`lightbench/tasks/non_stationary.py`)**: moved `last_step` from `state.shared` into per-replica `state.tensors["last_step"]` in both `MovingTarget` and `StaleGradients`, restoring exact batched-vs-solo parity for `LBFGS` (`moving_target` `LBFGS`: `0.000 -> 0.484`).
+- **Optimizer `.train()` mode restoration (`lightbench/hpo.py`)**: `_evaluate()` now restores `.train()` via `try`/`finally` for **both** `opt_single` and every optimizer in `opts_list` (fixing `hb:SFAdamW` staying stuck in `.eval()` mode after the first check).
+- **Cross-replica quantization isolation & `NaN`/`Inf` safety (`lightbench/hpo.py`, `lightbench/precision.py`)**: `_prepare_forward_params()` now quantizes `param_quant` per replica along dim 0 (preventing divergent siblings from poisoning global `absmax` scales), and `uniform_quantize()` masks non-finite elements identically to `fp8_quantize()` on both per-tensor and blockwise paths.
+- **`OptunaHPO` startup trials & log-scale divergence handling (`lightbench/hpo.py`)**: `TPESampler` and `GPSampler` now use `n_startup_trials = max(2, min(10, n_trials // 3))` instead of starving `budget=12` runs, and diverged trials report bounded log-scale values instead of `1e30` (`gp` rises from `#6` `0.474` to **`#1` `0.601`**).
+- **`storage` alias filtering, cache fingerprinting, CLI parity, and OSI `LICENSE`**: `BenchmarkResult.filter()` now normalizes `storage` via `normalize_storage()` (fixing `storages=["bf16+8"]`); schema `"3.1"` headers store and validate `run_fingerprint`; `cli.py` adds `--markdown` to `precisions`/`schedules`/`modifiers` and full filter + `--p` flags to `audit`; `optim.py` removes unused imports and misleading error text; `LICENSE` now contains the verbatim SPDX BSD 3-Clause text.
+
+### Changed
+- **5 task calibrations & `XorMemory` op fusion**:
+  - `noisy_quadratic`: coupled block-rotated stiff-noisy / flat-clean `16×16` quadratic (`ICC`: `0.49 -> 0.98`, `SNR`: `1.1 -> 6.1`).
+  - `gradient_spikes`: exact-1-random-row-per-step stratified spikes (`ICC`: `0.44 -> 0.77`).
+  - `sharp_constraint`: recalibrated `λ`/`κ` range (`Mean`: `0.15 -> 0.51`, `ICC = 0.76`).
+  - `layer_scale`: four all-2D mixed-shape matrix layers with growing rotated within-layer curvature (`κ_in=1e1..1e4`), breaking `ill_conditioned <-> layer_scale` (`+0.922 -> < 0.80`).
+  - `precision_swamping`: rotated `8×8` matrix quartic flat-basin shifted to `bf16`-exact `w*∈[8,12]`, breaking `dense_quadratic <-> precision_swamping` (`+0.912 -> < 0.80`).
+  - `xor_memory`: hoisted bias addition out of the recurrence loop and fused `r`/`z` sigmoid (`2.1×` faster in the full audit).
+
+### Verified
+- `272 passed, 1 skipped` locally (`torch 2.16.0+cpu`), `ruff check` and `ruff format --check` clean.
+- `273 passed, 0 failed, 0 skipped` live on `2× RTX 4090` (`torch 2.16.0+cu132`, CUDA `13.2`, unmodified PyPI `heavyball 4.0.0`, `optuna 5.1.0`, `scipy 1.18.1`, `numpy 2.5.5`, zero shims).
+- **21,801 native v3.1.0 probes** (`7,578` core `18×25×3` + `14,223` across all 23 sub-tracks): **`25/25` tasks `OK` (`Flagged tasks: NONE`)**, `Cap% = 0%`, `mean_Inv = 0.00%`, `mean_ICC = 0.864`, `effective_rank = 5.83/18` (`PC1 = 32.8%`), `single_seed_rho = 0.9821`.
+
 ## [3.0.0] - 2026-12-25
 
 ### Breaking Changes

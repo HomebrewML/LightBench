@@ -17,40 +17,44 @@ class NoisyQuadratic(Task):
     meta = TaskMeta(
         name="noisy_quadratic",
         family="stochastic",
-        summary="Shifted rotated 16x16 quadratic (κ=10) with additive i.i.d. Gaussian gradient noise.",
+        summary="Shifted coupled 16x16 matrix quadratic pairing rotated stiff-noisy (κ=10) and flat-clean rows.",
         tags=frozenset({"convex", "stochastic", "matrix"}),
         default_steps=1536,
         cost_hint=0.7,
         stochastic=True,
-        max_d=8.0,
+        max_d=4.0,
     )
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:
-        return f"σ={10.0 ** (-2.2 + 1.0 * d):.2g}"
+        return f"σ={0.02 * (10.0 ** (1.5 * d)):.2g},κ=1e{1.0 + 3.0 * d:.1f}"
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
         self.dim = 16
-        self.sigma = 10.0 ** (-2.2 + 1.0 * difficulty)
+        self.sigma = 0.02 * (10.0 ** (1.5 * difficulty))
         gen = make_cpu_generator(seed, salt=20)
-        q, _ = torch.linalg.qr(torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64))
-        eigs = torch.logspace(0.0, -1.0, self.dim, dtype=torch.float64)
-        self.a_mat = (q @ torch.diag(eigs) @ q.T).to(device=device, dtype=dtype)
+        q_s, _ = torch.linalg.qr(torch.randn(8, 8, generator=gen, dtype=torch.float64))
+        q_f, _ = torch.linalg.qr(torch.randn(8, 8, generator=gen, dtype=torch.float64))
+        e_s = torch.logspace(0.0, -0.5, 8, dtype=torch.float64)
+        e_f = torch.logspace(-(0.5 + 1.5 * difficulty), -(1.0 + 1.5 * difficulty), 8, dtype=torch.float64)
+        self.a_stiff = (q_s @ torch.diag(e_s) @ q_s.T).to(device=device, dtype=dtype)
+        self.a_flat = (q_f @ torch.diag(e_f) @ q_f.T).to(device=device, dtype=dtype)
         w_star = nonzero_optimum((self.dim, self.dim), gen)
         self.w_star = w_star.to(device=device, dtype=dtype)
         w0 = w_star + torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64)
         super().__init__(difficulty, device, dtype, seed, (w0,), target_metric=0.05)
 
     def sample_batch(self, step: int, gen: torch.Generator) -> Tensor:
-        return torch.randn((self.dim, self.dim), generator=gen, dtype=torch.float32).to(
-            device=self.device, dtype=self.dtype
-        )
+        return torch.randn((8, self.dim), generator=gen, dtype=torch.float32).to(device=self.device, dtype=self.dtype)
 
     def loss_batch(self, stacked: tuple[Tensor, ...], batch: Tensor, step: int, state: TaskState) -> Tensor:
         diff = stacked[0] - self.w_star.unsqueeze(0)
-        return torch.matmul(self.a_mat, diff).square().mean(dim=(-1, -2)) + 2.0 * (
-            diff * (self.sigma * batch.unsqueeze(0))
+        d_s, d_f = diff[:, :8, :], diff[:, 8:, :]
+        l_s = torch.matmul(self.a_stiff, d_s).square().mean(dim=(-1, -2)) + 2.0 * (
+            d_s * (self.sigma * batch.unsqueeze(0))
         ).mean(dim=(-1, -2))
+        l_f = torch.matmul(self.a_flat, d_f).square().mean(dim=(-1, -2))
+        return 0.5 * (l_s + l_f)
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
         return rms(stacked[0] - self.w_star.unsqueeze(0))
@@ -106,7 +110,7 @@ class GradientSpikes(Task):
     meta = TaskMeta(
         name="gradient_spikes",
         family="stochastic",
-        summary="Shifted rotated 16x16 matrix quadratic (κ=10..316) with per-row 8% multiplicative curvature spikes up to 2.0e4x.",
+        summary="Shifted rotated 16x16 matrix quadratic (κ=10..316) with per-step random-row multiplicative curvature spikes up to 2.0e4x.",
         tags=frozenset({"convex", "stochastic", "matrix", "outliers"}),
         default_steps=1536,
         cost_hint=0.7,
@@ -121,7 +125,6 @@ class GradientSpikes(Task):
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
         self.dim = 16
         self.spike = 10.0 ** (0.5 + 3.8 * difficulty)
-        self.prob = 0.08
         gen = make_cpu_generator(seed, salt=22)
         q, _ = torch.linalg.qr(torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64))
         eigs = torch.logspace(0.0, -(0.5 + 0.75 * difficulty), self.dim, dtype=torch.float64)
@@ -132,8 +135,10 @@ class GradientSpikes(Task):
         super().__init__(difficulty, device, dtype, seed, (w0,), target_metric=1e-2)
 
     def sample_batch(self, step: int, gen: torch.Generator) -> Tensor:
-        mask = (torch.rand((self.dim,), generator=gen) < self.prob).to(torch.float32)
-        return ((1.0 + (self.spike - 1.0) * mask) / float(self.dim)).to(device=self.device, dtype=self.dtype)
+        idx = int(torch.randint(0, self.dim, (1,), generator=gen).item())
+        w = torch.ones((self.dim,), dtype=torch.float32)
+        w[idx] = float(self.spike)
+        return (w / float(self.dim)).to(device=self.device, dtype=self.dtype)
 
     def loss_batch(self, stacked: tuple[Tensor, ...], batch: Tensor, step: int, state: TaskState) -> Tensor:
         diff = stacked[0] - self.w_star.unsqueeze(0)

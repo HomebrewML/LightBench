@@ -27,8 +27,8 @@ class SharpConstraint(Task):
 
     @classmethod
     def _lam_kexp(cls, d: float) -> tuple[float, float]:
-        lam = 2.0 + (10.0 ** (0.5 + 3.5 * d) if d <= 1.0 else 10.0 ** (4.0 + 1.5 * math.tanh(d - 1.0)))
-        return lam, 1.0 + 2.5 * d
+        lam = 2.0 + (10.0 ** (0.2 + 1.8 * d) if d <= 1.0 else 10.0 ** (2.0 + 1.5 * math.tanh(d - 1.0)))
+        return lam, 0.5 + 1.5 * d
 
     @classmethod
     def describe_difficulty(cls, d: float) -> str:

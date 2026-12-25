@@ -197,13 +197,22 @@ def test_multi_axis_filter_group_compare_and_jsonl_roundtrip(tmp_path: Path) -> 
     path = tmp_path / "run.jsonl"
     res.save(path)
     header = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
-    assert header["__lightbench__"] == "3.0"
+    assert header["__lightbench__"] == "3.1"
     assert "env" in header
     loaded = BenchmarkResult.load(path)
-    assert loaded.schema_version == "3.0"
+    assert loaded.schema_version == "3.1"
     assert len(loaded.probes) == 4
     assert ("A[bf16]", "t_unprobed", 0) in loaded.expected_cells
     assert loaded.statuses["B[bf16]"] == "pruned_separated"
+
+    res_stor = BenchmarkResult(
+        [
+            _probe("H[bf16+8]", "t1", "f1", "float32", 0.7, True, optimizer="hb:AdamW", storage="bfloat16+8"),
+            _probe("H[fp32]", "t1", "f1", "float32", 0.5, True, optimizer="hb:AdamW", storage="float32"),
+        ]
+    )
+    assert res_stor.filter(storages=["bf16+8"]).candidates == ("H[bf16+8]",)
+    assert res_stor.filter(axes={"storage": ["bf16+8"]}).candidates == ("H[bf16+8]",)
 
     bf16 = loaded.filter(dtypes=["bf16"])
     assert bf16.precisions == ("bfloat16",)

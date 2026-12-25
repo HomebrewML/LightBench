@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from lightbench.optim import normalize_storage
 from lightbench.types import (
     CellKey,
     CellSummary,
@@ -178,12 +179,14 @@ class BenchmarkResult:
         task_meta: dict[str, dict[str, Any]] | None = None,
         statuses: dict[str, str] | None = None,
         candidate_axes: dict[str, dict[str, str]] | None = None,
-        schema_version: str = "3.0",
+        schema_version: str = "3.1",
         env: dict[str, Any] | None = None,
+        run_fingerprint: dict[str, Any] | None = None,
     ) -> None:
         self.probes: list[ProbeRecord] = list(probes)
         self.schema_version: str = str(schema_version)
         self.env: dict[str, Any] = dict(env or {})
+        self.run_fingerprint: dict[str, Any] | None = dict(run_fingerprint) if run_fingerprint is not None else None
         seen_cells = set(expected_cells)
         self.candidate_axes: dict[str, dict[str, str]] = {k: dict(v) for k, v in (candidate_axes or {}).items()}
         for p in self.probes:
@@ -287,7 +290,7 @@ class BenchmarkResult:
         if raw_precs is not None:
             want_axes["precision"] = {normalize_precision_alias(p) for p in raw_precs}
         if storages is not None:
-            want_axes["storage"] = {normalize_precision_alias(s) for s in storages}
+            want_axes["storage"] = {normalize_storage(s) for s in storages}
         if schedules is not None:
             want_axes["schedule"] = {str(s).strip().lower() for s in schedules}
         if clips is not None:
@@ -297,7 +300,12 @@ class BenchmarkResult:
         if axes is not None:
             for k, vals in axes.items():
                 nk = _norm_axis_key(k)
-                want_axes[nk] = {normalize_precision_alias(v) if nk == "precision" else str(v) for v in vals}
+                if nk == "precision":
+                    want_axes[nk] = {normalize_precision_alias(v) for v in vals}
+                elif nk == "storage":
+                    want_axes[nk] = {normalize_storage(v) for v in vals}
+                else:
+                    want_axes[nk] = {str(v) for v in vals}
 
         match = make_meta_filter(
             tasks=tasks,
@@ -313,8 +321,10 @@ class BenchmarkResult:
             for ak, allowed in want_axes.items():
                 default_val = "none" if ak in ("clip", "ema") else ""
                 val = cand_axes.get(ak, default_val)
-                if ak in ("precision", "storage"):
+                if ak == "precision":
                     val = normalize_precision_alias(val) if val else ""
+                elif ak == "storage":
+                    val = normalize_storage(val) if val else ""
                 if val not in allowed:
                     return False
             fam, ttags = self._meta_for(task)
@@ -342,6 +352,7 @@ class BenchmarkResult:
             kept_axes,
             schema_version=self.schema_version,
             env=self.env,
+            run_fingerprint=self.run_fingerprint,
         )
 
     def _grouped_probes(self) -> dict[CellKey, list[ProbeRecord]]:
@@ -611,8 +622,9 @@ class BenchmarkResult:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         header = {
-            "__lightbench__": "3.0",
+            "__lightbench__": "3.1",
             "env": self.env,
+            "run_fingerprint": self.run_fingerprint,
             "expected_cells": [list(c) for c in self.expected_cells],
             "candidate_axes": self.candidate_axes,
             "task_meta": self.task_meta,
@@ -627,7 +639,7 @@ class BenchmarkResult:
 
     @classmethod
     def load(cls, *paths: str | Path) -> BenchmarkResult:
-        """Load and merge one or more LightBench 3.0 JSONL result files."""
+        """Load and merge one or more LightBench 3.1 JSONL result files."""
         probes: list[ProbeRecord] = []
         expected_cells: set[CellKey] = set()
         task_meta: dict[str, dict[str, Any]] = {}
@@ -635,6 +647,7 @@ class BenchmarkResult:
         candidate_axes: dict[str, dict[str, str]] = {}
         versions: list[str] = []
         env: dict[str, Any] = {}
+        run_fingerprint: dict[str, Any] | None = None
         for raw_path in paths:
             with Path(raw_path).open("r", encoding="utf-8") as f:
                 for line in f:
@@ -650,6 +663,8 @@ class BenchmarkResult:
                         versions.append(str(obj["__lightbench__"]))
                         if isinstance(obj.get("env"), dict) and not env:
                             env = dict(obj["env"])
+                        if isinstance(obj.get("run_fingerprint"), dict) and run_fingerprint is None:
+                            run_fingerprint = dict(obj["run_fingerprint"])
                         for c in obj.get("expected_cells", ()):
                             if len(c) == 3:
                                 expected_cells.add((str(c[0]), str(c[1]), int(c[2])))
@@ -666,7 +681,7 @@ class BenchmarkResult:
                         probes.append(rec)
                         expected_cells.add((rec.candidate, rec.task, rec.seed))
                         candidate_axes.setdefault(rec.candidate, dict(rec.axes))
-        schema_ver = min(versions) if versions else "3.0"
+        schema_ver = min(versions) if versions else "3.1"
         return cls(
             probes,
             sorted(expected_cells),
@@ -675,6 +690,7 @@ class BenchmarkResult:
             candidate_axes,
             schema_version=schema_ver,
             env=env,
+            run_fingerprint=run_fingerprint,
         )
 
     def format_table(self, ratings: Sequence[Rating], *, markdown: bool = False) -> str:
@@ -735,8 +751,8 @@ class BenchmarkResult:
             rows.append(row)
         return _format_markdown_or_text(headers, rows, markdown)
 
-    def audit(self, *, redundancy_threshold: float = 0.90, agg: str = "geomean") -> Any:
+    def audit(self, *, redundancy_threshold: float = 0.90, agg: str = "geomean", p: float = 0.5) -> Any:
         """Run self-auditing diagnostics (ICC, SNR, saturation, redundancy, effective rank)."""
         from lightbench.audit import audit_result
 
-        return audit_result(self, redundancy_threshold=redundancy_threshold, agg=agg)
+        return audit_result(self, redundancy_threshold=redundancy_threshold, agg=agg, p=p)
