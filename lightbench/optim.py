@@ -1,4 +1,4 @@
-"""Optimizer resolution, HeavyBall 4.0 compatibility, storage specs, and active HPO spaces."""
+"""Optimizer resolution, PyPI HeavyBall 4.0 integration, storage specs, and active HPO spaces."""
 
 from __future__ import annotations
 
@@ -18,13 +18,17 @@ _STORAGE_ALIASES: dict[str, str] = {
     "float32": "float32",
     "bf16": "bfloat16",
     "bfloat16": "bfloat16",
-    "bf16+8": "bf16+8",
-    "bf16+16": "bf16+16",
+    "fp16": "float16",
+    "float16": "float16",
+    "bf16+8": "bfloat16+8",
+    "bfloat16+8": "bfloat16+8",
+    "bf16+16": "bfloat16+16",
+    "bfloat16+16": "bfloat16+16",
 }
 
 
 def normalize_storage(storage: str | None) -> str:
-    """Normalize a HeavyBall optimizer-state storage specification."""
+    """Normalize a HeavyBall 4.0 optimizer-state storage specification."""
     if storage is None:
         return "float32"
     key = str(storage).strip().lower()
@@ -34,22 +38,28 @@ def normalize_storage(storage: str | None) -> str:
 
 
 def storage_kwargs(storage: str | None) -> dict[str, Any]:
-    """Map a storage-precision spec to HeavyBall 4.0 optimizer constructor kwargs."""
+    """Map a storage-precision spec to HeavyBall 4.0 ``storage_dtype`` kwargs."""
     norm = normalize_storage(storage)
-    return {
-        "float32": {},
-        "bfloat16": {"storage_dtype": "bfloat16"},
-        "bf16+8": {"ecc": 8},
-        "bf16+16": {"ecc": 16},
-    }[norm]
+    if norm == "float32":
+        return {}
+    return {"storage_dtype": norm}
 
 
-def _is_slab_optimizer(factory: Callable[..., Any]) -> bool:
-    return isinstance(factory, type) and any(base.__name__ == "HeavyBallOptimizer" for base in factory.__mro__)
+def _is_heavyball_optimizer(factory: Callable[..., Any]) -> bool:
+    return isinstance(factory, type) and any(
+        base.__name__ == "Optimizer" and base.__module__.startswith("heavyball") for base in factory.__mro__
+    )
+
+
+def _supports_storage(factory: Callable[..., Any]) -> bool:
+    if _is_heavyball_optimizer(factory):
+        return "storage_dtype" in getattr(factory, "options", ("storage_dtype",))
+    param_names, _defaults, _has_var_kw = _signature_info(factory)
+    return "storage_dtype" in param_names
 
 
 def _signature_info(factory: Callable[..., Any]) -> tuple[frozenset[str], dict[str, Any], bool]:
-    """Inspect a class/callable signature directly (preserving HeavyBall 4.0 facade signatures)."""
+    """Inspect a class/callable signature directly."""
     try:
         sig = inspect.signature(factory)
     except (TypeError, ValueError):
@@ -76,6 +86,13 @@ def _alpha_is_smoothing(defaults: dict[str, Any]) -> bool:
     return isinstance(val, (int, float)) and 0.0 < float(val) < 1.0
 
 
+def _beta_tuple_len(defaults: dict[str, Any]) -> int:
+    val = defaults.get("betas")
+    if isinstance(val, (tuple, list)):
+        return len(val)
+    return 0
+
+
 def _infer_space(
     name: str,
     param_names: frozenset[str],
@@ -99,18 +116,23 @@ def _infer_space(
             dims.append(SpaceDim("lr", 1e-5, 1e2, log=True))
         return tuple(dims)
 
+    b1_hi = 0.999 if "sfadamw" in name.lower() else 1.0
+    b_len = _beta_tuple_len(defaults)
     if "betas" in param_names and "betas" not in fixed_kwargs:
-        dims.append(SpaceDim("1mbeta1", 1e-3, 1.0, log=True))
-        dims.append(SpaceDim("1mbeta2", 1e-5, 1.0, log=True))
+        dims.append(SpaceDim("1mbeta1", 1e-3, b1_hi, log=True))
+        if b_len >= 2 or b_len == 0:
+            dims.append(SpaceDim("1mbeta2", 1e-5, 1.0, log=True))
+        if b_len >= 3:
+            dims.append(SpaceDim("1mbeta3", 1e-5, 1.0, log=True))
     else:
         if any(k in param_names and k not in fixed_kwargs for k in ("beta1", "beta", "momentum")):
-            dims.append(SpaceDim("1mbeta1", 1e-3, 1.0, log=True))
+            dims.append(SpaceDim("1mbeta1", 1e-3, b1_hi, log=True))
         if ("beta2" in param_names and "beta2" not in fixed_kwargs) or (
             "alpha" in param_names and "alpha" not in fixed_kwargs and _alpha_is_smoothing(defaults)
         ):
             dims.append(SpaceDim("1mbeta2", 1e-5, 1.0, log=True))
 
-    if "beta3" in param_names and "beta3" not in fixed_kwargs:
+    if "beta3" in param_names and "beta3" not in fixed_kwargs and b_len < 3:
         dims.append(SpaceDim("1mbeta3", 1e-5, 1.0, log=True))
     if "alpha" in param_names and "alpha" not in fixed_kwargs and not _alpha_is_smoothing(defaults):
         dims.append(SpaceDim("alpha", 0.1, 10.0, log=True))
@@ -118,9 +140,7 @@ def _infer_space(
         dims.append(SpaceDim("1mshampoo_beta", 1e-4, 1.0, log=True))
     if "precond_lr" in param_names and "precond_lr" not in fixed_kwargs:
         dims.append(SpaceDim("precond_lr", 1e-3, 1.0, log=True))
-    if "preconditioner_update_probability" in param_names and "preconditioner_update_probability" not in fixed_kwargs:
-        dims.append(SpaceDim("precond_prob", 0.02, 1.0, log=True))
-    if "mars_gamma" in param_names and "mars_gamma" not in fixed_kwargs:
+    if "mars_gamma" not in fixed_kwargs and (fixed_kwargs.get("mars") is True or "mars_gamma" in param_names):
         dims.append(SpaceDim("mars_gamma", 1e-4, 1e-1, log=True))
     if "sam_step_size" in param_names and "sam_step_size" not in fixed_kwargs:
         dims.append(SpaceDim("sam_step_size", 1e-4, 1.0, log=True))
@@ -141,28 +161,16 @@ def _detect_closure(factory: Callable[..., Any], name: str, defaults: dict[str, 
     return getattr(factory, "hessian_approx", None) is True
 
 
-def _space_dim_to_param_names(dim_name: str, alpha_smoothing: bool) -> tuple[str, ...]:
-    if dim_name == "lr":
-        return ("lr",)
-    if dim_name == "1mbeta1":
-        return ("betas", "beta1", "beta", "momentum")
-    if dim_name == "1mbeta2":
-        return ("betas", "beta2", "alpha") if alpha_smoothing else ("betas", "beta2")
-    if dim_name == "1mbeta3":
-        return ("beta3",)
-    if dim_name == "alpha":
-        return ("alpha",)
-    if dim_name == "1mshampoo_beta":
-        return ("shampoo_beta",)
-    if dim_name == "precond_lr":
-        return ("precond_lr",)
-    if dim_name == "precond_prob":
-        return ("preconditioner_update_probability",)
-    if dim_name == "mars_gamma":
-        return ("mars_gamma",)
-    if dim_name == "sam_step_size":
-        return ("sam_step_size",)
-    return (dim_name,)
+_CELL_MAP: dict[str, tuple[str, ...]] = {
+    "1mbeta1": ("omb1", "beta1", "momentum"),
+    "1mbeta2": ("omb2", "beta2"),
+    "1mbeta3": ("omb3", "beta3"),
+    "alpha": ("alpha",),
+    "1mshampoo_beta": ("ombs", "shampoo_beta"),
+    "precond_lr": ("precond_lr",),
+    "mars_gamma": ("mars_gamma",),
+    "sam_step_size": ("sam_step_size",),
+}
 
 
 def _clamp_beta(val: float) -> float:
@@ -179,7 +187,7 @@ class OptimizerSpec:
     fixed_kwargs: dict[str, Any] = field(default_factory=dict)
     needs_closure: bool = False
     supports_multi_group: bool = True
-    is_slab: bool = False
+    is_heavyball: bool = False
     storage: str = "float32"
     param_names: frozenset[str] = field(default_factory=frozenset)
     defaults: dict[str, Any] = field(default_factory=dict)
@@ -187,47 +195,37 @@ class OptimizerSpec:
     explicit_space: bool = False
 
     def active_space(self, init_params: tuple[Tensor, ...]) -> tuple[SpaceDim, ...]:
-        """Return only hyperparameters active for the given parameter shapes (drops phantom dims)."""
-        if self.explicit_space or not init_params:
+        """Return only hyperparameters active for the given parameter shapes via HeavyBall ``route``/``hyper``."""
+        if self.explicit_space or not init_params or not self.is_heavyball:
             return self.space
 
-        recipe = getattr(self.factory, "recipe", None)
-        alpha_smoothing = _alpha_is_smoothing(self.defaults)
-        active_keys: set[str] | None = None
+        active_cells: set[str] | None = None
+        try:
+            meta_params = [
+                torch.nn.Parameter(torch.empty(p.shape, device="meta", dtype=torch.float32)) for p in init_params
+            ]
+            probe_opt = self.build(meta_params, **self.fixed_kwargs)
+            group = probe_opt.param_groups[0]
+            cells: set[str] = set()
+            for mp in meta_params:
+                route_name = probe_opt.route(mp, group)
+                for fn in probe_opt.chains[route_name]:
+                    cells.update(fn.hyper(group).keys())
+            active_cells = cells
+        except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+            active_cells = None
 
-        if recipe is not None and hasattr(recipe, "when") and hasattr(recipe, "then") and hasattr(recipe, "otherwise"):
-            try:
-                hb = _import_heavyball()
-                param_info_cls = getattr(hb, "ParamInfo", None) if hb is not None else None
-                then_hit = False
-                else_hit = False
-                for p in init_params:
-                    matched = bool(recipe.when(param_info_cls(p))) if param_info_cls is not None else (p.ndim >= 2)
-                    if matched:
-                        then_hit = True
-                    else:
-                        else_hit = True
-                active_keys = set()
-                if then_hit and hasattr(recipe.then, "defaults"):
-                    active_keys.update(recipe.then.defaults.keys())
-                if else_hit and hasattr(recipe.otherwise, "defaults"):
-                    active_keys.update(recipe.otherwise.defaults.keys())
-            except (AttributeError, RuntimeError, TypeError, ValueError):
-                active_keys = None
+        if active_cells is None:
+            return self.space
 
         out: list[SpaceDim] = []
-        base_name = getattr(self.factory, "__name__", self.name).lower()
-        all_2d = all(p.ndim == 2 for p in init_params)
         for dim in self.space:
-            if active_keys is not None:
-                candidates = _space_dim_to_param_names(dim.name, alpha_smoothing)
-                if not any(c in active_keys for c in candidates):
-                    continue
-            # Muon's 2D Newton-Schulz path ignores beta2 even though Route.then lists it in defaults.
-            if all_2d and base_name in ("muon", "normuon") and dim.name == "1mbeta2":
+            if dim.name in ("lr", "weight_decay"):
+                out.append(dim)
                 continue
-            out.append(dim)
-
+            cell_keys = _CELL_MAP.get(dim.name)
+            if cell_keys is None or any(ck in active_cells for ck in cell_keys):
+                out.append(dim)
         return tuple(out) if out else self.space[:1]
 
     def to_group_kwargs(self, raw: dict[str, float], weight_decay: float = 0.0) -> dict[str, Any]:
@@ -238,13 +236,35 @@ class OptimizerSpec:
             kw["lr"] = float(raw["lr"])
 
         if "betas" in self.param_names and "betas" not in kw:
-            if "1mbeta1" in raw or "1mbeta2" in raw:
+            if "1mbeta1" in raw or "1mbeta2" in raw or "1mbeta3" in raw:
                 def_betas = self.defaults.get("betas")
-                def_b1 = float(def_betas[0]) if isinstance(def_betas, (tuple, list)) and len(def_betas) >= 2 else 0.9
-                def_b2 = float(def_betas[1]) if isinstance(def_betas, (tuple, list)) and len(def_betas) >= 2 else 0.99
-                b1 = _clamp_beta(1.0 - float(raw["1mbeta1"])) if "1mbeta1" in raw else _clamp_beta(def_b1)
-                b2 = _clamp_beta(1.0 - float(raw["1mbeta2"])) if "1mbeta2" in raw else _clamp_beta(def_b2)
-                kw["betas"] = (b1, b2)
+                if isinstance(def_betas, (tuple, list)) and len(def_betas) >= 3:
+                    b1 = (
+                        _clamp_beta(1.0 - float(raw["1mbeta1"]))
+                        if "1mbeta1" in raw
+                        else _clamp_beta(float(def_betas[0]))
+                    )
+                    b2 = (
+                        _clamp_beta(1.0 - float(raw["1mbeta2"]))
+                        if "1mbeta2" in raw
+                        else _clamp_beta(float(def_betas[1]))
+                    )
+                    b3 = (
+                        _clamp_beta(1.0 - float(raw["1mbeta3"]))
+                        if "1mbeta3" in raw
+                        else _clamp_beta(float(def_betas[2]))
+                    )
+                    kw["betas"] = (b1, b2, b3)
+                else:
+                    def_b1 = (
+                        float(def_betas[0]) if isinstance(def_betas, (tuple, list)) and len(def_betas) >= 2 else 0.9
+                    )
+                    def_b2 = (
+                        float(def_betas[1]) if isinstance(def_betas, (tuple, list)) and len(def_betas) >= 2 else 0.99
+                    )
+                    b1 = _clamp_beta(1.0 - float(raw["1mbeta1"])) if "1mbeta1" in raw else _clamp_beta(def_b1)
+                    b2 = _clamp_beta(1.0 - float(raw["1mbeta2"])) if "1mbeta2" in raw else _clamp_beta(def_b2)
+                    kw["betas"] = (b1, b2)
         else:
             if "1mbeta1" in raw:
                 b1 = _clamp_beta(1.0 - float(raw["1mbeta1"]))
@@ -273,12 +293,10 @@ class OptimizerSpec:
         if "precond_lr" in raw and "precond_lr" in self.param_names and "precond_lr" not in kw:
             kw["precond_lr"] = float(raw["precond_lr"])
         if (
-            "precond_prob" in raw
-            and "preconditioner_update_probability" in self.param_names
-            and "preconditioner_update_probability" not in kw
+            "mars_gamma" in raw
+            and ("mars_gamma" in self.param_names or kw.get("mars") is True)
+            and "mars_gamma" not in kw
         ):
-            kw["preconditioner_update_probability"] = float(min(1.0, max(1e-4, raw["precond_prob"])))
-        if "mars_gamma" in raw and "mars_gamma" in self.param_names and "mars_gamma" not in kw:
             kw["mars_gamma"] = float(raw["mars_gamma"])
         if "sam_step_size" in raw and "sam_step_size" in self.param_names and "sam_step_size" not in kw:
             kw["sam_step_size"] = float(raw["sam_step_size"])
@@ -296,12 +314,13 @@ class OptimizerSpec:
         return kw
 
     def build(self, params_or_groups: Any, **extra: Any) -> torch.optim.Optimizer:
-        """Instantiate the underlying PyTorch/HeavyBall optimizer."""
-        if extra:
+        """Instantiate the underlying PyTorch/HeavyBall optimizer, honoring ``fixed_kwargs``."""
+        merged = {**self.fixed_kwargs, **extra}
+        if merged:
             allowed = (
-                extra
+                merged
                 if (self.has_var_kw or not self.param_names)
-                else {k: v for k, v in extra.items() if k in self.param_names}
+                else {k: v for k, v in merged.items() if k in self.param_names}
             )
             return self.factory(params_or_groups, **allowed)
         return self.factory(params_or_groups)
@@ -354,19 +373,14 @@ def _spec_from_factory(
     norm_storage = normalize_storage(storage)
     st_kw = storage_kwargs(norm_storage)
     if st_kw:
-        missing = [k for k in st_kw if k not in param_names and not has_var_kw]
-        if missing:
+        if not _supports_storage(factory):
             raise ValueError(
-                f"Optimizer '{name}' does not support storage='{norm_storage}' "
-                f"(missing parameter(s): {missing}). Use a HeavyBall optimizer such as 'hb:AdamW' or 'SOAP'."
+                f"Optimizer '{name}' does not support storage='{norm_storage}'. "
+                f"Use a HeavyBall 4.0 optimizer such as 'hb:AdamW' or 'hb:SOAP'."
             )
         fixed.update(st_kw)
 
-    is_slab = _is_slab_optimizer(factory)
-
-    # HeavyBall 2.x/3.x defaulted warmup_steps=100; disable when exposed.
-    if "warmup_steps" in param_names and "warmup_steps" not in fixed and factory.__module__.startswith("heavyball"):
-        fixed["warmup_steps"] = 0
+    is_hb = _is_heavyball_optimizer(factory)
 
     if name.lower().endswith("lbfgs"):
         fixed.setdefault("max_iter", 1)
@@ -382,7 +396,7 @@ def _spec_from_factory(
         else _infer_space(name, param_names, defaults, fixed, tune_weight_decay=tune_weight_decay, lr_only=lr_only)
     )
     closure = _detect_closure(factory, name, defaults) if needs_closure is None else needs_closure
-    multi_group = ((not closure) and (not is_slab)) if supports_multi_group is None else supports_multi_group
+    multi_group = ((not closure) and (not is_hb)) if supports_multi_group is None else supports_multi_group
 
     return OptimizerSpec(
         name=name,
@@ -391,7 +405,7 @@ def _spec_from_factory(
         fixed_kwargs=fixed,
         needs_closure=closure,
         supports_multi_group=multi_group,
-        is_slab=is_slab,
+        is_heavyball=is_hb,
         storage=norm_storage,
         param_names=param_names,
         defaults=defaults,
@@ -465,7 +479,6 @@ def resolve_optimizer(
     label = opt.strip()
     raw_name = label
 
-    # Explicit namespace prefix: torch:AdamW, hb:AdamW, heavyball:SOAP, pkg.mod:Class
     if ":" in raw_name:
         mod_name, attr_name = raw_name.split(":", 1)
         mlow = mod_name.lower()
@@ -485,7 +498,9 @@ def resolve_optimizer(
         if mlow in ("hb", "heavyball"):
             factory = _find_heavyball_optim(attr_name)
             if factory is None:
-                raise ImportError(f"Optimizer '{label}' requires HeavyBall to be installed and define '{attr_name}'.")
+                raise ImportError(
+                    f"Optimizer '{label}' requires HeavyBall 4.0 to be installed and define '{attr_name}'."
+                )
             return _spec_from_factory(
                 label,
                 factory,
@@ -507,7 +522,7 @@ def resolve_optimizer(
             lr_only=lr_only,
         )
 
-    # Prefix modifiers (e.g. cautious-AdamW, mars-AdamW)
+    # Composable HeavyBall 4.0 prefix modifiers (cautious-AdamW, mars-AdamW, cautious-mars-SOAP, ...)
     modifiers: set[str] = set()
     changed = True
     while changed:
@@ -518,39 +533,10 @@ def resolve_optimizer(
                 modifiers.add(tag)
                 changed = True
 
-    if modifiers:
-        # HeavyBall 4.0 exposes dedicated facade classes (e.g. CautiousAdamW, MARSAdamW).
-        if modifiers == {"caution"}:
-            cls = _find_heavyball_optim(f"Cautious{raw_name}")
-            if cls is not None:
-                return _spec_from_factory(
-                    label,
-                    cls,
-                    fixed_kwargs=extra_fixed,
-                    space=space,
-                    storage=norm_storage,
-                    tune_weight_decay=tune_weight_decay,
-                    lr_only=lr_only,
-                )
-            extra_fixed["caution"] = True
-        elif modifiers == {"mars"}:
-            cls = _find_heavyball_optim(f"MARS{raw_name}")
-            if cls is not None:
-                return _spec_from_factory(
-                    label,
-                    cls,
-                    fixed_kwargs=extra_fixed,
-                    space=space,
-                    storage=norm_storage,
-                    tune_weight_decay=tune_weight_decay,
-                    lr_only=lr_only,
-                )
-            extra_fixed["mars"] = True
-        else:
-            if "caution" in modifiers:
-                extra_fixed["caution"] = True
-            if "mars" in modifiers:
-                extra_fixed["mars"] = True
+    if "caution" in modifiers:
+        extra_fixed["caution"] = True
+    if "mars" in modifiers:
+        extra_fixed["mars"] = True
 
     low = raw_name.lower()
     if norm_storage == "float32" and not modifiers:
@@ -593,48 +579,17 @@ def resolve_optimizer(
             )
 
     # Prefer HeavyBall when storage != float32, modifier prefixes are used, or for bare "Muon"
-    # (torch.optim.Muon rejects 1D parameters whereas HeavyBall Muon routes 2D->Muon and 1D->AdamW).
+    # (torch.optim.Muon rejects 1D parameters whereas heavyball.Muon handles mixed 2D/1D params).
     prefer_hb = norm_storage != "float32" or bool(modifiers) or low == "muon"
-    if prefer_hb:
-        hb_cls = _find_heavyball_optim(raw_name)
-        if hb_cls is not None:
+    lookup_order = (
+        (_find_heavyball_optim, _find_torch_optim) if prefer_hb else (_find_torch_optim, _find_heavyball_optim)
+    )
+    for finder in lookup_order:
+        cls = finder(raw_name)
+        if cls is not None:
             return _spec_from_factory(
                 label,
-                hb_cls,
-                fixed_kwargs=extra_fixed,
-                space=space,
-                storage=norm_storage,
-                tune_weight_decay=tune_weight_decay,
-                lr_only=lr_only,
-            )
-        torch_cls = _find_torch_optim(raw_name)
-        if torch_cls is not None:
-            return _spec_from_factory(
-                label,
-                torch_cls,
-                fixed_kwargs=extra_fixed,
-                space=space,
-                storage=norm_storage,
-                tune_weight_decay=tune_weight_decay,
-                lr_only=lr_only,
-            )
-    else:
-        torch_cls = _find_torch_optim(raw_name)
-        if torch_cls is not None:
-            return _spec_from_factory(
-                label,
-                torch_cls,
-                fixed_kwargs=extra_fixed,
-                space=space,
-                storage=norm_storage,
-                tune_weight_decay=tune_weight_decay,
-                lr_only=lr_only,
-            )
-        hb_cls = _find_heavyball_optim(raw_name)
-        if hb_cls is not None:
-            return _spec_from_factory(
-                label,
-                hb_cls,
+                cls,
                 fixed_kwargs=extra_fixed,
                 space=space,
                 storage=norm_storage,
@@ -642,9 +597,8 @@ def resolve_optimizer(
                 lr_only=lr_only,
             )
 
-    # Check if dtype alias accidentally passed as optimizer? No, raise helpful error.
     raise ValueError(
-        f"Unknown optimizer '{label}'. Provide a torch.optim name, HeavyBall name, "
+        f"Unknown optimizer '{label}'. Provide a torch.optim name, HeavyBall 4.0 name, "
         f"'torch:Class' / 'hb:Class' / 'module:Class' path, or OptimizerSpec "
         f"(available dtypes: {dtype_name(resolve_dtype('fp32'))} etc.)."
     )

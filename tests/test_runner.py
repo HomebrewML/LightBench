@@ -130,8 +130,8 @@ def test_unbounded_exponential_bracketing_and_max_d_guard(tmp_path: Path) -> Non
     assert res.statuses["AdamW"] == "pruned_separated"
     assert res.statuses["RMSprop"] == "settled"
 
-    # Legacy v2.1 cache file is ignored rather than silently polluting a v2.2 run.
-    legacy = tmp_path / "old_v21.jsonl"
+    # Incompatible older schema cache file is ignored rather than silently polluting a 3.0 run.
+    legacy = tmp_path / "old_v22.jsonl"
     old_p = _synthetic_probe_fn({"SGD": {"ill_conditioned": 0.9}}, [])(
         grid(["SGD"])[0],
         tasks.tasks[0].build_template(0.9, torch.device("cpu"), torch.float32, 0),
@@ -142,7 +142,7 @@ def test_unbounded_exponential_bracketing_and_max_d_guard(tmp_path: Path) -> Non
         seed=0,
     )
     legacy.write_text(
-        json.dumps({"__lightbench__": "2.1", "task_meta": {"ill_conditioned": {"family": "conditioning"}}})
+        json.dumps({"__lightbench__": "2.2", "task_meta": {"ill_conditioned": {"family": "conditioning"}}})
         + "\n"
         + json.dumps(old_p.to_dict())
         + "\n",
@@ -156,7 +156,9 @@ def test_unbounded_exponential_bracketing_and_max_d_guard(tmp_path: Path) -> Non
         probe_fn=_synthetic_probe_fn({"SGD": {"ill_conditioned": 0.2}}, calls_fresh),
     )
     assert len(calls_fresh) > 0
-    assert BenchmarkResult.load(legacy).schema_version == "2.2"
+    loaded_fresh = BenchmarkResult.load(legacy)
+    assert loaded_fresh.schema_version == "3.0"
+    assert loaded_fresh.env["torch"] == torch.__version__
 
 
 def test_non_monotone_inversion_terminates_without_loop() -> None:

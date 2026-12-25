@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lightbench"
-version = "2.2.0"
+version = "3.0.0"
 description = "Principled, general capability benchmark suite for PyTorch optimizers, HPO, precision, and quantization"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 license = "BSD-3-Clause"
 license-files = ["LICENSE"]
 authors = [{ name = "LightBench Authors", email = "github.lightbench@nestler.sh" }]
@@ -17,19 +17,19 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "torch>=2.2",
-    "numpy>=1.26",
-    "typer>=0.12",
+    "torch>=2.16,<3.0",
+    "numpy>=2.3.4",
+    "typer>=0.20",
 ]
 
 [project.optional-dependencies]
 heavyball = ["heavyball>=4.0"]
-optuna = ["optuna>=4.0", "cmaes>=0.12"]
+optuna = ["optuna>=5.0", "cmaes>=0.13", "scipy>=1.15"]
 dev = [
-    "pytest>=8.0",
-    "ruff>=0.6",
-    "build>=1.0",
-    "twine>=5.0",
+    "pytest>=9.0",
+    "ruff>=0.17",
+    "build>=1.5",
+    "twine>=6.0",
 ]
 
 [project.scripts]

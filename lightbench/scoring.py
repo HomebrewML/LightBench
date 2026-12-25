@@ -178,10 +178,12 @@ class BenchmarkResult:
         task_meta: dict[str, dict[str, Any]] | None = None,
         statuses: dict[str, str] | None = None,
         candidate_axes: dict[str, dict[str, str]] | None = None,
-        schema_version: str = "2.2",
+        schema_version: str = "3.0",
+        env: dict[str, Any] | None = None,
     ) -> None:
         self.probes: list[ProbeRecord] = list(probes)
         self.schema_version: str = str(schema_version)
+        self.env: dict[str, Any] = dict(env or {})
         seen_cells = set(expected_cells)
         self.candidate_axes: dict[str, dict[str, str]] = {k: dict(v) for k, v in (candidate_axes or {}).items()}
         for p in self.probes:
@@ -245,11 +247,8 @@ class BenchmarkResult:
 
     def _task_max_d(self, task_name: str) -> float | None:
         info = self.task_meta.get(task_name, {})
-        if "max_d" in info and info["max_d"] is not None:
-            return float(info["max_d"])
-        if self.schema_version < "2.2":
-            return 1.0
-        return None
+        val = info.get("max_d")
+        return float(val) if val is not None else None
 
     def _meta_for(self, task_name: str) -> tuple[str, tuple[str, ...]]:
         info = self.task_meta.get(task_name, {})
@@ -336,7 +335,13 @@ class BenchmarkResult:
         kept_axes = {k: v for k, v in self.candidate_axes.items() if k in kept_cands}
         kept_statuses = {k: v for k, v in self.statuses.items() if k in kept_cands}
         return BenchmarkResult(
-            kept_probes, kept_cells, self.task_meta, kept_statuses, kept_axes, schema_version=self.schema_version
+            kept_probes,
+            kept_cells,
+            self.task_meta,
+            kept_statuses,
+            kept_axes,
+            schema_version=self.schema_version,
+            env=self.env,
         )
 
     def _grouped_probes(self) -> dict[CellKey, list[ProbeRecord]]:
@@ -606,7 +611,8 @@ class BenchmarkResult:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         header = {
-            "__lightbench__": "2.2",
+            "__lightbench__": "3.0",
+            "env": self.env,
             "expected_cells": [list(c) for c in self.expected_cells],
             "candidate_axes": self.candidate_axes,
             "task_meta": self.task_meta,
@@ -621,13 +627,14 @@ class BenchmarkResult:
 
     @classmethod
     def load(cls, *paths: str | Path) -> BenchmarkResult:
-        """Load and merge one or more LightBench 2.0/2.1/2.2 JSONL result files."""
+        """Load and merge one or more LightBench 3.0 JSONL result files."""
         probes: list[ProbeRecord] = []
         expected_cells: set[CellKey] = set()
         task_meta: dict[str, dict[str, Any]] = {}
         statuses: dict[str, str] = {}
         candidate_axes: dict[str, dict[str, str]] = {}
         versions: list[str] = []
+        env: dict[str, Any] = {}
         for raw_path in paths:
             with Path(raw_path).open("r", encoding="utf-8") as f:
                 for line in f:
@@ -641,22 +648,11 @@ class BenchmarkResult:
                         statuses.update({str(k): str(v) for k, v in obj["__lightbench_status__"].items()})
                     elif obj.get("__lightbench__"):
                         versions.append(str(obj["__lightbench__"]))
+                        if isinstance(obj.get("env"), dict) and not env:
+                            env = dict(obj["env"])
                         for c in obj.get("expected_cells", ()):
                             if len(c) == 3:
                                 expected_cells.add((str(c[0]), str(c[1]), int(c[2])))
-                            elif len(c) >= 4:
-                                # Back-compat for v2.0 (optimizer, task, dtype, seed) headers.
-                                opt_s, task_s, dt_s, seed_i = (
-                                    str(c[0]),
-                                    str(c[1]),
-                                    normalize_precision_alias(c[2]),
-                                    int(c[3]),
-                                )
-                                expected_cells.add((opt_s, task_s, seed_i))
-                                candidate_axes.setdefault(
-                                    opt_s,
-                                    {"optimizer": opt_s, "precision": dt_s, "hpo": "unknown", "storage": "float32"},
-                                )
                         candidate_axes.update(
                             {
                                 str(k): {str(ak): str(av) for ak, av in v.items()}
@@ -670,8 +666,16 @@ class BenchmarkResult:
                         probes.append(rec)
                         expected_cells.add((rec.candidate, rec.task, rec.seed))
                         candidate_axes.setdefault(rec.candidate, dict(rec.axes))
-        schema_ver = min(versions) if versions else "2.2"
-        return cls(probes, sorted(expected_cells), task_meta, statuses, candidate_axes, schema_version=schema_ver)
+        schema_ver = min(versions) if versions else "3.0"
+        return cls(
+            probes,
+            sorted(expected_cells),
+            task_meta,
+            statuses,
+            candidate_axes,
+            schema_version=schema_ver,
+            env=env,
+        )
 
     def format_table(self, ratings: Sequence[Rating], *, markdown: bool = False) -> str:
         """Format aggregated ratings as a compact readable table."""

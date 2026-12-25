@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.metadata as _md
 import itertools
 import json
 import math
 import multiprocessing as mp
+import platform
 import statistics
 import time
 from collections import defaultdict
@@ -397,6 +399,26 @@ def _coerce_candidates(
     )
 
 
+def _runtime_env(device: torch.device) -> dict[str, str | None]:
+    def _pkg_ver(pkg: str) -> str | None:
+        try:
+            return _md.version(pkg)
+        except _md.PackageNotFoundError:
+            return None
+
+    return {
+        "lightbench": _pkg_ver("lightbench") or "3.0.0",
+        "python": platform.python_version(),
+        "torch": torch.__version__,
+        "cuda": torch.version.cuda,
+        "numpy": _pkg_ver("numpy"),
+        "heavyball": _pkg_ver("heavyball"),
+        "optuna": _pkg_ver("optuna"),
+        "scipy": _pkg_ver("scipy"),
+        "device": str(device),
+    }
+
+
 def run(
     candidates: Sequence[
         Candidate | str | type[torch.optim.Optimizer] | Callable[..., torch.optim.Optimizer] | OptimizerSpec
@@ -414,7 +436,7 @@ def run(
     config: RunConfig | None = None,
     probe_fn: Callable[..., ProbeRecord] | None = None,
 ) -> BenchmarkResult:
-    """Run LightBench 2.2 with global interval racing, batching, caching, transfer, and parallelism."""
+    """Run LightBench 3.0 with global interval racing, batching, caching, transfer, and parallelism."""
     cfg = config if config is not None else RunConfig()
     if cfg.mode not in ("rank", "best", "full"):
         raise ValueError(f"Unknown mode='{cfg.mode}'. Expected 'rank', 'best', or 'full'.")
@@ -476,7 +498,7 @@ def run(
     wrote_header = False
     if cache_path is not None and cache_path.exists():
         loaded = BenchmarkResult.load(cache_path)
-        if loaded.schema_version >= "2.2":
+        if loaded.schema_version == "3.0":
             for p in loaded.probes:
                 key = (p.candidate, p.task, p.seed)
                 if key in expected_set and abs(p.weight_decay - cfg.weight_decay) <= 1e-12:
@@ -488,7 +510,7 @@ def run(
         elif cfg.verbose:
             print(
                 f"[lightbench] Ignoring incompatible cache schema v{loaded.schema_version} "
-                f"in {cache_path} (expected >= 2.2); starting fresh."
+                f"in {cache_path} (expected 3.0); starting fresh."
             )
 
     cell_w = _cell_weights(expected_cells, task_map, cfg.weight_by)
@@ -508,8 +530,10 @@ def run(
 
     t_start = time.perf_counter()
     new_probes = 0
+    env_info = _runtime_env(dev)
     header = {
-        "__lightbench__": "2.2",
+        "__lightbench__": "3.0",
+        "env": env_info,
         "expected_cells": [list(c) for c in expected_cells],
         "candidate_axes": candidate_axes,
         "task_meta": task_meta,
@@ -730,7 +754,7 @@ def run(
                 fut.cancel()
             executor.shutdown(wait=True)
 
-    final_result = BenchmarkResult(probes, expected_cells, task_meta, statuses, candidate_axes)
+    final_result = BenchmarkResult(probes, expected_cells, task_meta, statuses, candidate_axes, env=env_info)
     if cache_path is not None:
         if not wrote_header:
             final_result.save(cache_path)

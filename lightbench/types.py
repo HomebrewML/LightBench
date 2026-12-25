@@ -1,4 +1,4 @@
-"""Core data structures, Candidate model, and dtype/filter helpers for LightBench 2.2."""
+"""Core data structures, Candidate model, and dtype/filter helpers for LightBench 3.0."""
 
 from __future__ import annotations
 
@@ -259,27 +259,11 @@ class ProbeRecord:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ProbeRecord:
-        raw_axes = {str(k): str(v) for k, v in data.get("axes", {}).items()}
-        candidate = str(data.get("candidate") or raw_axes.get("optimizer", data.get("optimizer", "")))
-        if not raw_axes:
-            prec = normalize_precision_alias(str(data.get("precision", data.get("dtype", "float32"))))
-            raw_axes = {
-                "optimizer": str(data.get("optimizer", candidate)),
-                "hpo": str(data.get("hpo", "unknown")),
-                "precision": prec,
-                "storage": str(data.get("storage", "float32")),
-                "schedule": str(data.get("schedule", "constant")),
-                "clip": str(data.get("clip", "none")),
-                "ema": str(data.get("ema", "none")),
-            }
-        elif "precision" in raw_axes:
+        raw_axes = {str(k): str(v) for k, v in data["axes"].items()}
+        if "precision" in raw_axes:
             raw_axes["precision"] = normalize_precision_alias(raw_axes["precision"])
-
-        steps_used = int(data.get("steps_used", 0))
-        solved = bool(data["solved"])
-        configs_solved = int(data["configs_solved"]) if "configs_solved" in data else (1 if solved else 0)
         return cls(
-            candidate=candidate,
+            candidate=str(data["candidate"]),
             axes=raw_axes,
             task=str(data["task"]),
             family=str(data["family"]),
@@ -287,19 +271,19 @@ class ProbeRecord:
             seed=int(data["seed"]),
             difficulty=_decode_float(data["difficulty"]),
             difficulty_desc=str(data.get("difficulty_desc", "")),
-            solved=solved,
+            solved=bool(data["solved"]),
             progress=_decode_float(data.get("progress", 0.0)),
             best_metric=_decode_float(data.get("best_metric", math.inf)),
             init_metric=_decode_float(data.get("init_metric", 1.0)),
             target_metric=_decode_float(data.get("target_metric", 0.0)),
-            steps_used=steps_used,
+            steps_used=int(data.get("steps_used", 0)),
             steps_budget=int(data.get("steps_budget", 0)),
-            step_evals=int(data.get("step_evals", steps_used)),
+            step_evals=int(data.get("step_evals", 0)),
             configs_tried=int(data.get("configs_tried", 1)),
             wall_seconds=_decode_float(data.get("wall_seconds", 0.0)),
             hparams={k: _decode_float(v) for k, v in data.get("hparams", {}).items()},
             weight_decay=_decode_float(data.get("weight_decay", 0.0)),
-            configs_solved=configs_solved,
+            configs_solved=int(data.get("configs_solved", 0)),
         )
 
 

@@ -31,7 +31,7 @@ from lightbench.types import SpaceDim, TaskMeta
 def test_compact_search_spaces_torch_and_custom() -> None:
     sgd = resolve_optimizer("SGD")
     assert [d.name for d in sgd.space] == ["lr"]
-    assert sgd.supports_multi_group and not sgd.needs_closure and not sgd.is_slab
+    assert sgd.supports_multi_group and not sgd.needs_closure and not sgd.is_heavyball
 
     sgdm = resolve_optimizer("SGDM")
     assert [d.name for d in sgdm.space] == ["lr", "1mbeta1"]
@@ -61,55 +61,91 @@ def test_heavyball_4_resolution_and_active_spaces() -> None:
     tpl_vec = get_template("ill_conditioned", 0.2, "cpu", torch.float32, seed=0)
 
     soap = resolve_optimizer("SOAP")
-    assert soap.is_slab and not soap.supports_multi_group
+    assert soap.is_heavyball and not soap.supports_multi_group
     soap_mat_dims = [d.name for d in soap.active_space(tpl_mat.init_params)]
-    assert set(soap_mat_dims) == {"lr", "1mbeta1", "1mbeta2", "1mshampoo_beta", "precond_prob"}
+    assert set(soap_mat_dims) == {"lr", "1mbeta1", "1mbeta2", "1mshampoo_beta"}
     soap_vec_dims = [d.name for d in soap.active_space(tpl_vec.init_params)]
     assert set(soap_vec_dims) == {"lr", "1mbeta1", "1mbeta2"}
 
     muon = resolve_optimizer("Muon")
-    assert muon.is_slab
+    assert muon.is_heavyball
     assert [d.name for d in muon.active_space(tpl_mat.init_params)] == ["lr", "1mbeta1"]
-    assert {d.name for d in muon.active_space(tpl_vec.init_params)} == {"lr", "1mbeta1", "1mbeta2"}
+    assert [d.name for d in muon.active_space(tpl_vec.init_params)] == ["lr", "1mbeta1"]
     if hasattr(torch.optim, "Muon"):
         t_muon = resolve_optimizer("torch:Muon")
-        assert not t_muon.is_slab
+        assert not t_muon.is_heavyball
+
+    normuon = resolve_optimizer("NorMuon")
+    assert {d.name for d in normuon.active_space(tpl_mat.init_params)} == {"lr", "1mbeta1", "1mbeta2"}
+    assert [d.name for d in normuon.active_space(tpl_vec.init_params)] == ["lr", "1mbeta1"]
 
     kron = resolve_optimizer("PSGDKron")
-    assert {d.name for d in kron.active_space(tpl_mat.init_params)} == {"lr", "precond_lr", "precond_prob"}
-    assert {d.name for d in kron.active_space(tpl_vec.init_params)} == {"lr", "1mbeta1", "1mbeta2"}
+    assert {d.name for d in kron.active_space(tpl_mat.init_params)} == {"lr", "1mbeta1", "precond_lr"}
+    assert {d.name for d in kron.active_space(tpl_vec.init_params)} == {"lr", "1mbeta1", "precond_lr"}
 
     ademamix = resolve_optimizer("AdEMAMix")
-    assert "alpha" in [d.name for d in ademamix.space]
-    assert ademamix.to_group_kwargs({"lr": 1e-3, "alpha": 3.0})["alpha"] == pytest.approx(3.0)
+    assert {"alpha", "1mbeta1", "1mbeta2", "1mbeta3"}.issubset({d.name for d in ademamix.space})
+    kw_ad = ademamix.to_group_kwargs({"lr": 1e-3, "1mbeta1": 0.1, "1mbeta2": 0.01, "1mbeta3": 0.001, "alpha": 3.0})
+    assert kw_ad["alpha"] == pytest.approx(3.0)
+    assert len(kw_ad["betas"]) == 3
 
     cautious = resolve_optimizer("cautious-AdamW")
-    assert cautious.is_slab
+    assert cautious.is_heavyball and cautious.fixed_kwargs.get("caution") is True
     mars = resolve_optimizer("mars-AdamW")
+    assert mars.is_heavyball and mars.fixed_kwargs.get("mars") is True
     assert "mars_gamma" in [d.name for d in mars.space]
 
-    for storage in ("float32", "bfloat16", "bf16+8", "bf16+16"):
+    for storage, expected_sd in (
+        ("float32", "float32"),
+        ("bfloat16", "bfloat16"),
+        ("float16", "float16"),
+        ("bf16+8", "bfloat16+8"),
+        ("bf16+16", "bfloat16+16"),
+    ):
         spec = resolve_optimizer("hb:AdamW", storage=storage)
-        assert spec.storage == storage
-        assert spec.is_slab
+        assert spec.storage == expected_sd
+        assert spec.is_heavyball
 
 
 def test_heavyball_optimizers_and_storage_run_cleanly() -> None:
     pytest.importorskip("heavyball")
     tpl = get_template("kronecker_quadratic", 0.0, "cpu", torch.float32, seed=0)
     hpo = ZoomedSHAHPO(explore_configs=4, warm_configs=0, zoom_configs=2)
-    for name in ("hb:AdamW", "SOAP", "PSGDKron", "Muon", "MARSAdamW", "CautiousAdamW", "AdEMAMix", "ScheduleFree"):
+    for name in ("hb:AdamW", "SOAP", "PSGDKron", "Muon", "mars-AdamW", "cautious-AdamW", "AdEMAMix", "hb:SFAdamW"):
         rec = evaluate_probe(resolve_optimizer(name), tpl, steps=64, hpo=hpo, check_every=16, seed=0)
         assert math.isfinite(rec.best_metric), f"{name} produced non-finite best_metric"
         assert rec.step_evals > 0
 
-    for storage in ("float32", "bfloat16", "bf16+8", "bf16+16"):
+    for storage in ("float32", "bfloat16", "float16", "bfloat16+8", "bfloat16+16"):
         spec = resolve_optimizer("hb:AdamW", storage=storage)
         rec = evaluate_probe(
             spec, tpl, steps=64, hpo=FixedHPO({"lr": 0.05, "1mbeta1": 0.1, "1mbeta2": 0.01}), check_every=16
         )
         assert rec.storage == storage
         assert math.isfinite(rec.best_metric)
+
+    # Confirm bfloat16+8 really allocates int8 ECC buffers (not silently running float32).
+    w = torch.nn.Parameter(torch.randn(8, 8))
+    opt_ecc = resolve_optimizer("hb:AdamW", storage="bfloat16+8").build([w], lr=0.01)
+    with torch.compiler.set_stance("force_eager"):
+        w.square().sum().backward()
+        opt_ecc.step()
+    assert any(k.endswith(".ecc") and v.dtype == torch.int8 for k, v in opt_ecc.state[w].items())
+
+    # Confirm mars-AdamW really allocates mars_old_grad state.
+    w2 = torch.nn.Parameter(torch.randn(8, 8))
+    opt_mars = resolve_optimizer("mars-AdamW").build([w2], lr=0.01)
+    with torch.compiler.set_stance("force_eager"):
+        w2.square().sum().backward()
+        opt_mars.step()
+    assert "mars_old_grad" in opt_mars.state[w2]
+
+    # Confirm SFAdamW space never hits invalid betas[0] == 0 on eval().
+    sf_spec = resolve_optimizer("hb:SFAdamW")
+    sf_cfg = {d.name: d.decode(1.0) for d in sf_spec.space}
+    sf_cfg["lr"] = 1e-3
+    rec_sf = evaluate_probe(sf_spec, tpl, steps=8, hpo=FixedHPO(sf_cfg), check_every=4, seed=0)
+    assert math.isfinite(rec_sf.best_metric)
 
 
 def test_precision_presets_and_stochastic_rounding() -> None:

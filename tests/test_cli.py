@@ -13,17 +13,17 @@ runner = CliRunner()
 
 
 def test_cli_version() -> None:
-    assert lightbench.__version__ == "2.2.0"
+    assert lightbench.__version__ == "3.0.0"
     res = runner.invoke(app, ["--version"])
     assert res.exit_code == 0, res.stdout
-    assert "2.2.0" in res.stdout
+    assert "3.0.0" in res.stdout
 
 
 def test_cli_tasks_and_precisions() -> None:
     res = runner.invoke(app, ["tasks", "--family", "conditioning"])
     assert res.exit_code == 0, res.stdout
     assert "ill_conditioned" in res.stdout
-    assert "sylvester_quadratic" in res.stdout
+    assert "dense_quadratic" in res.stdout
     assert "rosenbrock" not in res.stdout
 
     pres = runner.invoke(app, ["precisions"])

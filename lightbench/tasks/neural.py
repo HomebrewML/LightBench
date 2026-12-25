@@ -206,7 +206,7 @@ class AttentionRecall(Task):
 
     def _rmsnorm(self, x: Tensor, gain: Tensor) -> Tensor:
         eps = 1e-3 if x.dtype == torch.float16 else 1e-5
-        return x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps) * gain
+        return F.rms_norm(x, (x.shape[-1],), eps=eps) * gain
 
     def _forward(self, stacked: tuple[Tensor, ...], kv: Tensor, q_tok: Tensor) -> Tensor:
         w_q, w_k, w_v, w_o, ln_w = stacked
@@ -388,16 +388,13 @@ class TransformerInduction(Task):
                 torch.randn(self.d_model, self.vocab, generator=gen, dtype=torch.float64) * sd,
             ]
         )
-        self.causal_mask = torch.triu(
-            torch.ones(self.seq_len, self.seq_len, device=device, dtype=torch.bool), diagonal=1
-        )
         self.q_idx = torch.arange(2 * self.k_pairs, self.seq_len, 2, device=device, dtype=torch.long)
         self.x_val, self.y_val = _sample_fixed_q_induction(128, self.k_pairs, self.q_num, self.vocab, gen, device)
         super().__init__(difficulty, device, dtype, seed, tuple(params), target_metric=0.15)
 
     def _rmsnorm(self, x: Tensor, gain: Tensor) -> Tensor:
         eps = 1e-3 if x.dtype == torch.float16 else 1e-5
-        return x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps) * gain.view(gain.shape[0], 1, 1, -1)
+        return F.rms_norm(x, (x.shape[-1],), eps=eps) * gain.view(gain.shape[0], 1, 1, -1)
 
     def _forward_query_logits(self, stacked: tuple[Tensor, ...], tokens: Tensor) -> Tensor:
         tok_e, pos_e = stacked[0], stacked[1]
@@ -410,11 +407,13 @@ class TransformerInduction(Task):
             idx += 6
             h = self._rmsnorm(x, ln1)
             qkv = torch.einsum("bntd,bdk->bntk", h, wqkv).view(bsz, n, t, 3, self.n_heads, self.head_dim)
-            q, k, v = qkv.unbind(dim=3)
-            scores = torch.einsum("bnthd,bnshd->bnhts", q, k) * self.inv_sqrt_hd
-            scores = scores.masked_fill(self.causal_mask, -1e4 if x.dtype == torch.float16 else -1e9)
-            attn = F.softmax(scores, dim=-1)
-            ctx = torch.einsum("bnhts,bnshd->bnthd", attn, v).reshape(bsz, n, t, self.d_model)
+            q, k, v = qkv.permute(3, 0, 1, 4, 2, 5).reshape(3, bsz * n, self.n_heads, t, self.head_dim)
+            ctx = (
+                F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=self.inv_sqrt_hd)
+                .view(bsz, n, self.n_heads, t, self.head_dim)
+                .permute(0, 1, 3, 2, 4)
+                .reshape(bsz, n, t, self.d_model)
+            )
             x = x + torch.einsum("bntd,bdk->bntk", ctx, wo)
 
             h2 = self._rmsnorm(x, ln2)
@@ -502,9 +501,6 @@ class ZipfTransformer(Task):
             torch.ones(self.d_model, dtype=torch.float64),
             torch.randn(self.d_model, self.n_classes, generator=gen, dtype=torch.float64) * sd,
         )
-        self.causal_mask = torch.triu(
-            torch.ones(self.seq_len, self.seq_len, device=device, dtype=torch.bool), diagonal=1
-        )
         val_toks = torch.randint(0, self.vocab, (192, self.seq_len), generator=gen)
         val_toks[: self.vocab, -1] = torch.arange(self.vocab)
         val_toks[self.vocab : 2 * self.vocab, 0] = torch.arange(self.vocab)
@@ -518,7 +514,7 @@ class ZipfTransformer(Task):
 
     def _rmsnorm(self, x: Tensor, gain: Tensor) -> Tensor:
         eps = 1e-3 if x.dtype == torch.float16 else 1e-5
-        return x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps) * gain.view(gain.shape[0], 1, 1, -1)
+        return F.rms_norm(x, (x.shape[-1],), eps=eps) * gain.view(gain.shape[0], 1, 1, -1)
 
     def _forward_logits(self, stacked: tuple[Tensor, ...], tokens: Tensor) -> Tensor:
         tok_e, pos_e, ln1, wqkv, wo, ln2, w12, w3, ln_f, lm_head = stacked
@@ -527,10 +523,13 @@ class ZipfTransformer(Task):
         x = tok_e[:, tokens, :] + pos_e.unsqueeze(1)
         h = self._rmsnorm(x, ln1)
         qkv = torch.einsum("bntd,bdk->bntk", h, wqkv).view(bsz, n, t, 3, self.n_heads, self.head_dim)
-        q, k, v = qkv.unbind(dim=3)
-        scores = torch.einsum("bnthd,bnshd->bnhts", q, k) * self.inv_sqrt_hd
-        scores = scores.masked_fill(self.causal_mask, -1e4 if x.dtype == torch.float16 else -1e9)
-        ctx = torch.einsum("bnhts,bnshd->bnthd", F.softmax(scores, dim=-1), v).reshape(bsz, n, t, self.d_model)
+        q, k, v = qkv.permute(3, 0, 1, 4, 2, 5).reshape(3, bsz * n, self.n_heads, t, self.head_dim)
+        ctx = (
+            F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=self.inv_sqrt_hd)
+            .view(bsz, n, self.n_heads, t, self.head_dim)
+            .permute(0, 1, 3, 2, 4)
+            .reshape(bsz, n, t, self.d_model)
+        )
         x = x + torch.einsum("bntd,bdk->bntk", ctx, wo)
         h2 = self._rmsnorm(x, ln2)
         gate, up = torch.einsum("bntd,bdk->bntk", h2, w12).chunk(2, dim=-1)
