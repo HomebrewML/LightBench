@@ -196,8 +196,8 @@ def run(
     """Run LightBench 2.2 across optimizers, HPO algorithms, precisions, and storage modes."""
     eff_precisions = precision or dtype or ["float32"]
     req_dtypes = set()
-    for p in eff_precisions:
-        req_dtypes.update(resolve_precision(p).required_dtypes())
+    for prec in eff_precisions:
+        req_dtypes.update(resolve_precision(prec).required_dtypes())
 
     s = get_suite(
         tasks=task or None,

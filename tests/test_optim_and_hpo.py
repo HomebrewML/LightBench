@@ -69,14 +69,14 @@ def test_heavyball_4_resolution_and_active_spaces() -> None:
     muon = resolve_optimizer("Muon")
     assert muon.is_slab
     assert [d.name for d in muon.active_space(tpl_mat.init_params)] == ["lr", "1mbeta1"]
-    assert set(d.name for d in muon.active_space(tpl_vec.init_params)) == {"lr", "1mbeta1", "1mbeta2"}
+    assert {d.name for d in muon.active_space(tpl_vec.init_params)} == {"lr", "1mbeta1", "1mbeta2"}
     if hasattr(torch.optim, "Muon"):
         t_muon = resolve_optimizer("torch:Muon")
         assert not t_muon.is_slab
 
     kron = resolve_optimizer("PSGDKron")
-    assert set(d.name for d in kron.active_space(tpl_mat.init_params)) == {"lr", "precond_lr", "precond_prob"}
-    assert set(d.name for d in kron.active_space(tpl_vec.init_params)) == {"lr", "1mbeta1", "1mbeta2"}
+    assert {d.name for d in kron.active_space(tpl_mat.init_params)} == {"lr", "precond_lr", "precond_prob"}
+    assert {d.name for d in kron.active_space(tpl_vec.init_params)} == {"lr", "1mbeta1", "1mbeta2"}
 
     ademamix = resolve_optimizer("AdEMAMix")
     assert "alpha" in [d.name for d in ademamix.space]
@@ -167,7 +167,7 @@ def test_all_hpos_respect_budget_and_solve_easy() -> None:
     spec = resolve_optimizer("AdamW")
     steps = 128
     budget = 6.0
-    max_evals = int(round(budget * steps))
+    max_evals = round(budget * steps)
 
     hpos = [
         RandomHPO(budget=budget),
