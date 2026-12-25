@@ -1,4 +1,4 @@
-"""Command-line interface for LightBench 2.2."""
+"""Command-line interface for LightBench 3.0."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def _main(
         help="Show the LightBench version and exit.",
     ),
 ) -> None:
-    """LightBench 2.2 CLI."""
+    """LightBench 3.0 CLI."""
 
 
 @app.command()
@@ -47,7 +47,7 @@ def tasks(
     dtype: list[str] = typer.Option([], "--dtype", help="Require support for dtype(s)."),
     markdown: bool = typer.Option(False, "--markdown", help="Format output as Markdown."),
 ) -> None:
-    """List available LightBench 2.2 capability tasks."""
+    """List available LightBench 3.0 capability tasks."""
     s = get_suite(
         families=family or None,
         tags=tag or None,
@@ -134,7 +134,9 @@ def run(
         [], "--dtype", help="Alias for --precision (e.g. float32, bfloat16, float16, float64)."
     ),
     storage: list[str] = typer.Option(
-        ["float32"], "--storage", help="HeavyBall optimizer-state storage: float32, bfloat16, bf16+8, bf16+16."
+        ["float32"],
+        "--storage",
+        help="HeavyBall 4.0 optimizer-state storage: float32, bfloat16, float16, bfloat16+8, bfloat16+16.",
     ),
     schedule: list[str] = typer.Option(
         ["constant"],
@@ -193,7 +195,7 @@ def run(
     markdown: bool = typer.Option(False, "--markdown", help="Format tables as Markdown."),
     quiet: bool = typer.Option(False, "--quiet", help="Suppress per-probe progress lines."),
 ) -> None:
-    """Run LightBench 2.2 across optimizers, HPO algorithms, precisions, and storage modes."""
+    """Run LightBench 3.0 across optimizers, HPO algorithms, precisions, and storage modes."""
     eff_precisions = precision or dtype or ["float32"]
     req_dtypes = set()
     for prec in eff_precisions:
@@ -255,7 +257,7 @@ def run(
 
 @app.command()
 def report(
-    files: list[Path] = typer.Argument(..., help="One or more LightBench 2.0/2.1/2.2 JSONL files."),
+    files: list[Path] = typer.Argument(..., help="One or more LightBench 3.0 JSONL files."),
     candidate: list[str] = typer.Option([], "--candidate", help="Filter to candidate label(s)."),
     opt: list[str] = typer.Option([], "--opt", help="Filter to optimizer name(s)."),
     hpo: list[str] = typer.Option([], "--hpo", help="Filter to HPO name(s)."),
@@ -315,7 +317,7 @@ def report(
 
 @app.command()
 def audit(
-    files: list[Path] = typer.Argument(..., help="One or more LightBench 2.0/2.1/2.2 JSONL files."),
+    files: list[Path] = typer.Argument(..., help="One or more LightBench 3.0 JSONL files."),
     candidate: list[str] = typer.Option([], "--candidate", help="Filter to candidate label(s)."),
     opt: list[str] = typer.Option([], "--opt", help="Filter to optimizer name(s)."),
     precision: list[str] = typer.Option([], "--precision", help="Filter to precision preset(s)."),

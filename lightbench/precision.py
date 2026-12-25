@@ -71,20 +71,29 @@ def fp8_quantize(
     stochastic: bool = False,
     gen: torch.Generator | None = None,
 ) -> Tensor:
-    """Pure-PyTorch simulated OCP FP8 (``e4m3`` or ``e5m2``) with per-tensor dynamic scaling."""
+    """OCP FP8 (``e4m3`` or ``e5m2``) with per-tensor dynamic scaling.
+
+    Uses native ``torch.float8_e4m3fn`` / ``torch.float8_e5m2`` for round-to-nearest
+    and bit-accurate PyTorch rounding when ``stochastic=True``.
+    """
     key = fmt.lower()
     if key == "e4m3":
-        ebits, mbits, max_val = 4, 3, 448.0
+        ebits, mbits, max_val, fp8_dtype = 4, 3, 448.0, torch.float8_e4m3fn
     elif key == "e5m2":
-        ebits, mbits, max_val = 5, 2, 57344.0
+        ebits, mbits, max_val, fp8_dtype = 5, 2, 57344.0, torch.float8_e5m2
     else:
         raise ValueError(f"Unsupported FP8 format '{fmt}'. Expected 'e4m3' or 'e5m2'.")
 
     orig_dtype = x.dtype
     xf = x.float()
-    absmax = xf.abs().amax().clamp_min(1e-12)
+    finite_mask = torch.isfinite(xf)
+    absmax = torch.where(finite_mask, xf.abs(), torch.zeros_like(xf)).amax().clamp_min(1e-12)
     scale = absmax / max_val
     scaled = xf / scale
+
+    if not stochastic:
+        q_nat = scaled.to(fp8_dtype).to(torch.float32) * scale
+        return torch.where(finite_mask, q_nat, xf).to(orig_dtype)
 
     sign = torch.sign(scaled)
     mag = scaled.abs()
@@ -100,23 +109,17 @@ def fp8_quantize(
     norm_mant = mant * 2.0  # in [1, 2)
     norm_exp = exp - 1
     frac = (norm_mant - 1.0) * levels
-    if stochastic:
-        u = _rand_like_cpu_safe(mag, gen)
-        q_frac = torch.floor(frac + u)
-    else:
-        q_frac = torch.round(frac)
+    u = _rand_like_cpu_safe(mag, gen)
+    q_frac = torch.floor(frac + u)
     q_norm = torch.ldexp(1.0 + q_frac / levels, norm_exp)
 
     # Subnormal numbers: uniform grid with spacing 2^(min_normal_exp - mbits).
     sub_scaled = mag / subnormal_step
-    if stochastic:
-        q_sub = torch.floor(sub_scaled + u) * subnormal_step
-    else:
-        q_sub = torch.round(sub_scaled) * subnormal_step
+    q_sub = torch.floor(sub_scaled + u) * subnormal_step
 
     q_mag = torch.where(mag >= min_normal, q_norm, q_sub).clamp(0.0, max_val)
     out = sign * q_mag * scale
-    return torch.where(torch.isfinite(xf), out, xf).to(orig_dtype)
+    return torch.where(finite_mask, out, xf).to(orig_dtype)
 
 
 def float_stochastic_round(x: Tensor, target_dtype: torch.dtype, gen: torch.Generator | None = None) -> Tensor:

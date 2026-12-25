@@ -30,7 +30,7 @@ class TaskState:
 
 
 class Task(ABC):
-    """Base class for every LightBench 2.2 capability task.
+    """Base class for every LightBench 3.0 capability task.
 
     Subclasses define ``meta``, ``describe_difficulty(d)``, ``__init__`` (calling
     ``super().__init__`` with ``init_params`` and ``target_metric``), ``loss_batch``,
@@ -100,7 +100,6 @@ class Task(ABC):
         """Compute per-replica non-negative error metrics of shape ``(B,)`` (lower is better)."""
 
 
-BatchedTemplate = Task  # Back-compat alias for callers importing BatchedTemplate.
 TaskClass = type[Task]
 
 _REGISTRY: dict[str, TaskClass] = {}

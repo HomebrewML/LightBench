@@ -1,4 +1,4 @@
-"""Non-stationary tracking and exact delayed-gradient tasks."""
+"""Non-stationary tracking and shifted exact delayed-gradient tasks."""
 
 from __future__ import annotations
 
@@ -8,11 +8,8 @@ import torch
 from torch import Tensor
 
 from lightbench.task import Task, TaskState, make_cpu_generator, register
+from lightbench.tasks._utils import nonzero_optimum, rms
 from lightbench.types import TaskMeta
-
-
-def _rms(x: Tensor) -> Tensor:
-    return x.flatten(1).square().mean(dim=-1).sqrt()
 
 
 @register
@@ -68,14 +65,14 @@ class MovingTarget(Task):
                 and state.tensors["ema_err"].shape[0] == w.shape[0]
                 and state.shared.get("last_step", -1) != step
             ):
-                state.tensors["ema_err"] = 0.85 * state.tensors["ema_err"] + 0.15 * _rms(diff.detach().float())
+                state.tensors["ema_err"] = 0.85 * state.tensors["ema_err"] + 0.15 * rms(diff.detach().float())
                 state.shared["last_step"] = step
         return torch.matmul(self.a_mat, diff).square().mean(dim=(-1, -2))
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
         if "ema_err" in state.tensors and state.tensors["ema_err"].shape[0] == stacked[0].shape[0]:
             return state.tensors["ema_err"].clone()
-        return _rms((stacked[0] - self._target(step).unsqueeze(0)).float())
+        return rms((stacked[0] - self._target(step).unsqueeze(0)).float())
 
 
 @register
@@ -83,7 +80,7 @@ class StaleGradients(Task):
     meta = TaskMeta(
         name="stale_gradients",
         family="non_stationary",
-        summary="Ill-conditioned 16x16 matrix quadratic (κ=10..1000) driven by exact τ-step delayed gradients (0..511).",
+        summary="Shifted ill-conditioned 16x16 matrix quadratic (κ=10..1000) driven by exact τ-step delayed gradients (0..511).",
         tags=frozenset({"convex", "non_stationary", "matrix"}),
         default_steps=2048,
         cost_hint=0.8,
@@ -97,7 +94,10 @@ class StaleGradients(Task):
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
         self.dim = 16
         self.delay = round(2.0 ** (9.0 * difficulty) - 1.0)
-        w0 = torch.randn(self.dim, self.dim, generator=make_cpu_generator(seed, salt=41), dtype=torch.float64)
+        gen = make_cpu_generator(seed, salt=41)
+        w_star = nonzero_optimum((self.dim, self.dim), gen)
+        self.w_star = w_star.to(device=device, dtype=dtype)
+        w0 = w_star + torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64)
         c = 10.0 ** torch.linspace(-1.0 - 2.0 * difficulty, 0.0, self.dim * self.dim, dtype=torch.float64)
         self.c = c.view(self.dim, self.dim).to(device=device, dtype=dtype)
         super().__init__(difficulty, device, dtype, seed, (w0,), target_metric=0.02)
@@ -122,8 +122,8 @@ class StaleGradients(Task):
                     ring[:, step % buf_len, :, :] = w.detach()
                     state.shared["last_step"] = step
                 prev_w = ring[:, (step - self.delay) % buf_len]
-            g_stale = (2.0 / float(self.dim * self.dim)) * self.c.unsqueeze(0) * prev_w
+            g_stale = (2.0 / float(self.dim * self.dim)) * self.c.unsqueeze(0) * (prev_w - self.w_star.unsqueeze(0))
         return (w * g_stale).sum(dim=(-1, -2))
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
-        return _rms(stacked[0])
+        return rms(stacked[0] - self.w_star.unsqueeze(0))

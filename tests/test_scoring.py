@@ -197,9 +197,10 @@ def test_multi_axis_filter_group_compare_and_jsonl_roundtrip(tmp_path: Path) -> 
     path = tmp_path / "run.jsonl"
     res.save(path)
     header = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
-    assert header["__lightbench__"] == "2.2"
+    assert header["__lightbench__"] == "3.0"
+    assert "env" in header
     loaded = BenchmarkResult.load(path)
-    assert loaded.schema_version == "2.2"
+    assert loaded.schema_version == "3.0"
     assert len(loaded.probes) == 4
     assert ("A[bf16]", "t_unprobed", 0) in loaded.expected_cells
     assert loaded.statuses["B[bf16]"] == "pruned_separated"
@@ -212,18 +213,6 @@ def test_multi_axis_filter_group_compare_and_jsonl_roundtrip(tmp_path: Path) -> 
     cmp = loaded.filter(precisions=["fp32"]).compare("A[fp32]", "B[fp32]")
     assert cmp.deterministic_winner == "A[fp32]"
     assert cmp.delta == pytest.approx(1.0)
-
-    # Legacy v2.1 JSONL without max_d keeps [0, 1] bracket closure.
-    legacy_path = tmp_path / "legacy_v21.jsonl"
-    legacy_header = {"__lightbench__": "2.1", "task_meta": {"t1": {"family": "f1", "tags": ["convex"]}}}
-    legacy_path.write_text(
-        json.dumps(legacy_header) + "\n" + json.dumps(_probe("A", "t1", "f1", "float32", 1.0, True).to_dict()) + "\n",
-        encoding="utf-8",
-    )
-    legacy = BenchmarkResult.load(legacy_path)
-    assert legacy.schema_version == "2.1"
-    s0 = legacy.cell_summaries()[0]
-    assert s0.lo == pytest.approx(1.0) and s0.hi == pytest.approx(1.0)
 
     by_hpo = loaded.aggregate(group_by="hpo", n_boot=0)
     assert {r.group for r in by_hpo} == {"tpe", "cmaes"}

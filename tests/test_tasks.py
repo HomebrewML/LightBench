@@ -1,4 +1,4 @@
-"""Verify all 25 LightBench 2.2 tasks across dtypes, nonzero gradients, isolation, and closure safety."""
+"""Verify all 25 LightBench 3.0 tasks across dtypes, nonzero optima, isolation, and closure safety."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ DTYPES = (torch.float64, torch.float32, torch.bfloat16, torch.float16)
 
 def test_task_count_families_and_matrix_balance() -> None:
     assert len(TASKS) == 25
+    assert "dense_quadratic" in TASKS
     assert "transformer_induction" in TASKS
     assert "batch_size_scaling" in TASKS
     assert "zipf_transformer" in TASKS
@@ -269,6 +270,33 @@ def test_specific_d_gt_1_invariants_and_fp16_overflow_guard() -> None:
     assert rec.solved is False and math.isinf(rec.best_metric)
 
 
+def test_no_zero_origin_shortcut_on_shifted_tasks() -> None:
+    shifted = (
+        "ill_conditioned",
+        "kronecker_quadratic",
+        "dense_quadratic",
+        "layer_scale",
+        "init_scale",
+        "precision_swamping",
+        "rosenbrock",
+        "saddle",
+        "sharp_constraint",
+        "sparse_updates",
+        "quantized_grad",
+        "stale_gradients",
+        "noisy_quadratic",
+        "heavy_tail_noise",
+        "gradient_spikes",
+        "correlated_noise",
+        "batch_size_scaling",
+    )
+    for name in shifted:
+        tpl = get_template(name, 0.5, "cpu", torch.float32, seed=0)
+        zeros = tuple(torch.zeros_like(p).unsqueeze(0) for p in tpl.init_params)
+        m_zero = float(tpl.metric_batch(zeros, 0, tpl.new_state(1))[0].item())
+        assert m_zero > tpl.target_metric * 5.0, f"{name} allows zero-origin shortcut (metric(0)={m_zero})"
+
+
 def test_cuda_all_tasks_precisions_modifiers_and_multi_gpu() -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")
@@ -342,7 +370,7 @@ def test_cuda_all_tasks_precisions_modifiers_and_multi_gpu() -> None:
     pytest.importorskip("heavyball")
     tpl_mat = get_template("kronecker_quadratic", 0.0, dev, torch.float32, seed=0)
     for opt_name, stor in (
-        ("hb:AdamW", "bf16+8"),
+        ("hb:AdamW", "bfloat16+8"),
         ("hb:SOAP", "float32"),
         ("hb:Muon", "float32"),
         ("hb:NorMuon", "float32"),
@@ -351,7 +379,7 @@ def test_cuda_all_tasks_precisions_modifiers_and_multi_gpu() -> None:
         rec_hb = lightbench.evaluate_probe(
             lightbench.resolve_optimizer(opt_name, storage=stor),
             tpl_mat,
-            steps=32,
+            steps=64,
             hpo=lightbench.ZoomedSHAHPO(explore_configs=4, warm_configs=0, zoom_configs=0),
             check_every=16,
             seed=0,

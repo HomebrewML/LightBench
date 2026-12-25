@@ -1,4 +1,4 @@
-"""Non-smooth, row-sparse, and quantized-gradient optimization tasks."""
+"""Shifted non-smooth, row-sparse, and quantized-gradient optimization tasks."""
 
 from __future__ import annotations
 
@@ -9,11 +9,8 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from lightbench.task import Task, TaskState, make_cpu_generator, register
+from lightbench.tasks._utils import nonzero_optimum, rms
 from lightbench.types import TaskMeta
-
-
-def _rms(x: Tensor) -> Tensor:
-    return x.flatten(1).square().mean(dim=-1).sqrt()
 
 
 @register
@@ -21,7 +18,7 @@ class SharpConstraint(Task):
     meta = TaskMeta(
         name="sharp_constraint",
         family="non_smooth",
-        summary="Rotated 16x16 matrix exact ReLU penalty constraint min c*(Z-1)^2 + λ·relu(Z) with sharp kink and coupled anisotropy.",
+        summary="Shifted rotated 16x16 matrix exact ReLU penalty constraint with sharp kink and coupled anisotropy.",
         tags=frozenset({"convex", "deterministic", "non_smooth", "matrix"}),
         default_steps=1536,
         cost_hint=0.7,
@@ -46,19 +43,22 @@ class SharpConstraint(Task):
         qr, _ = torch.linalg.qr(torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64))
         self.ql = ql.to(device=device, dtype=dtype)
         self.qr = qr.to(device=device, dtype=dtype)
+        w_star = nonzero_optimum((self.dim, self.dim), gen)
+        self.w_star = w_star.to(device=device, dtype=dtype)
         c = torch.logspace(0.0, -kexp, self.dim * self.dim, dtype=torch.float64).view(self.dim, self.dim)
         self.c = c.to(device=device, dtype=dtype)
         self.c_mean = float(c.mean().item())
         z0 = -(0.5 + 1.5 * torch.rand(self.dim, self.dim, generator=gen, dtype=torch.float64))
-        w0 = ql @ z0 @ qr.T
+        w0 = w_star + ql @ z0 @ qr.T
         super().__init__(difficulty, device, dtype, seed, (w0,), target_metric=2e-2)
 
     def loss_batch(self, stacked: tuple[Tensor, ...], batch: object, step: int, state: TaskState) -> Tensor:
-        z = torch.einsum("ij,bjk,kl->bil", self.ql.T, stacked[0], self.qr)
+        diff = stacked[0] - self.w_star.unsqueeze(0)
+        z = torch.einsum("ij,bjk,kl->bil", self.ql.T, diff, self.qr)
         return (self.c * (z - 1.0).square() + self.lam * F.relu(z)).mean(dim=(-1, -2)) - self.c_mean
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
-        return _rms(stacked[0])
+        return rms(stacked[0] - self.w_star.unsqueeze(0))
 
 
 @register
@@ -66,7 +66,7 @@ class SparseUpdates(Task):
     meta = TaskMeta(
         name="sparse_updates",
         family="non_smooth",
-        summary="Anisotropic Zipf-skewed row-sparse 64x8 embedding quadratic (κ=1..3.2e4).",
+        summary="Shifted anisotropic Zipf-skewed row-sparse 64x8 embedding quadratic (κ=1..3.2e4).",
         tags=frozenset({"convex", "stochastic", "sparse", "matrix"}),
         default_steps=2048,
         cost_hint=0.8,
@@ -81,6 +81,7 @@ class SparseUpdates(Task):
 
     def __init__(self, difficulty: float, device: torch.device, dtype: torch.dtype, seed: int) -> None:
         self.rows, self.cols = 64, 8
+        gen = make_cpu_generator(seed, salt=31)
         p_base = 2.0 ** (-1.0 - 4.5 * difficulty)
         row_probs = p_base * (torch.arange(1, self.rows + 1, dtype=torch.float64) ** (-0.6 * difficulty))
         self.row_probs = row_probs.to(device=device, dtype=torch.float32)
@@ -88,7 +89,9 @@ class SparseUpdates(Task):
         self.col_curv = (10.0 ** torch.linspace(0.0, -4.5 * difficulty, self.cols, dtype=torch.float64)).to(
             device=device, dtype=dtype
         )
-        w0 = torch.randn(self.rows, self.cols, generator=make_cpu_generator(seed, salt=31), dtype=torch.float64)
+        w_star = nonzero_optimum((self.rows, self.cols), gen)
+        self.w_star = w_star.to(device=device, dtype=dtype)
+        w0 = w_star + torch.randn(self.rows, self.cols, generator=gen, dtype=torch.float64)
         super().__init__(difficulty, device, dtype, seed, (w0,), target_metric=0.05)
 
     def sample_batch(self, step: int, gen: torch.Generator) -> Tensor:
@@ -97,10 +100,11 @@ class SparseUpdates(Task):
         return row_mask.unsqueeze(-1)
 
     def loss_batch(self, stacked: tuple[Tensor, ...], batch: Tensor, step: int, state: TaskState) -> Tensor:
-        return ((stacked[0] * batch.unsqueeze(0)).square() * self.col_curv).mean(dim=(-1, -2)) / self.p_mean
+        diff = stacked[0] - self.w_star.unsqueeze(0)
+        return ((diff * batch.unsqueeze(0)).square() * self.col_curv).mean(dim=(-1, -2)) / self.p_mean
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
-        return _rms(stacked[0])
+        return rms(stacked[0] - self.w_star.unsqueeze(0))
 
 
 @register
@@ -108,7 +112,7 @@ class QuantizedGrad(Task):
     meta = TaskMeta(
         name="quantized_grad",
         family="non_smooth",
-        summary="Rotated ill-conditioned 16x16 matrix quadratic (κ=1e1..3.2e6) with b-bit uniformly quantized gradients (10-bit to 1-bit).",
+        summary="Shifted rotated ill-conditioned 16x16 matrix quadratic (κ=1e1..3.2e6) with b-bit uniformly quantized gradients (10-bit to 1-bit).",
         tags=frozenset({"convex", "non_smooth", "matrix"}),
         default_steps=1536,
         cost_hint=0.7,
@@ -128,7 +132,9 @@ class QuantizedGrad(Task):
         qr, _ = torch.linalg.qr(torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64))
         self.ql = ql.to(device=device, dtype=dtype)
         self.qr = qr.to(device=device, dtype=dtype)
-        w0 = torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64)
+        w_star = nonzero_optimum((self.dim, self.dim), gen)
+        self.w_star = w_star.to(device=device, dtype=dtype)
+        w0 = w_star + torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64)
         c = 10.0 ** torch.linspace(-1.0 - 5.5 * difficulty, 0.0, self.dim * self.dim, dtype=torch.float64)
         self.c = c.view(self.dim, self.dim).to(device=device, dtype=dtype)
         super().__init__(difficulty, device, dtype, seed, (w0,), target_metric=0.02)
@@ -136,7 +142,8 @@ class QuantizedGrad(Task):
     def loss_batch(self, stacked: tuple[Tensor, ...], batch: object, step: int, state: TaskState) -> Tensor:
         w = stacked[0]
         with torch.no_grad():
-            z = torch.einsum("ij,bjk,kl->bil", self.ql.T, w.detach(), self.qr)
+            diff = w.detach() - self.w_star.unsqueeze(0)
+            z = torch.einsum("ij,bjk,kl->bil", self.ql.T, diff, self.qr)
             gz = (2.0 / float(self.dim * self.dim)) * self.c.unsqueeze(0) * z
             g = torch.einsum("ij,bjk,kl->bil", self.ql, gz, self.qr.T)
             absmax = g.flatten(1).abs().amax(dim=-1).clamp_min(1e-12).view(-1, 1, 1)
@@ -144,4 +151,4 @@ class QuantizedGrad(Task):
         return (w * g_q).sum(dim=(-1, -2))
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
-        return _rms(stacked[0])
+        return rms(stacked[0] - self.w_star.unsqueeze(0))

@@ -1,4 +1,4 @@
-"""Non-convex geometry tasks: curved valley, matrix congruence, strict saddle."""
+"""Non-convex geometry tasks: shifted curved valley, matrix congruence, shifted strict saddle."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import torch
 from torch import Tensor
 
 from lightbench.task import Task, TaskState, make_cpu_generator, register
+from lightbench.tasks._utils import nonzero_optimum, rms
 from lightbench.types import TaskMeta
 
 
@@ -16,7 +17,7 @@ class Rosenbrock(Task):
     meta = TaskMeta(
         name="rosenbrock",
         family="geometry",
-        summary="Rotated shifted 16D Rosenbrock curved valley centered at zero for fair low-precision testing.",
+        summary="Rotated 16D Rosenbrock curved valley shifted to a bf16/fp16-exact nonzero optimum x*.",
         tags=frozenset({"non_convex", "deterministic", "vector", "valley"}),
         default_steps=1536,
         cost_hint=0.7,
@@ -36,18 +37,20 @@ class Rosenbrock(Task):
         gen = make_cpu_generator(seed, salt=10)
         q, _ = torch.linalg.qr(torch.randn(self.dim, self.dim, generator=gen, dtype=torch.float64))
         self.q = q.to(device=device, dtype=dtype)
+        x_star = nonzero_optimum((self.dim,), gen)
+        self.x_star = x_star.to(device=device, dtype=dtype)
         u0 = torch.zeros(self.dim, dtype=torch.float64)
         u0[0::2] = -1.5
-        x0 = u0 @ q.T
+        x0 = x_star + u0 @ q.T
         super().__init__(difficulty, device, dtype, seed, (x0,), target_metric=2e-2)
 
     def loss_batch(self, stacked: tuple[Tensor, ...], batch: object, step: int, state: TaskState) -> Tensor:
-        u = stacked[0] @ self.q
+        u = (stacked[0] - self.x_star) @ self.q
         u_i, u_j = u[:, :-1], u[:, 1:]
         return (self.inv * u_i.square() + self.b_inv * (u_j - 2.0 * u_i - u_i.square()).square()).mean(dim=-1)
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
-        return stacked[0].square().mean(dim=-1).sqrt()
+        return rms(stacked[0] - self.x_star)
 
 
 @register
@@ -99,7 +102,7 @@ class Saddle(Task):
     meta = TaskMeta(
         name="saddle",
         family="geometry",
-        summary="Rotated 16x16 matrix strict saddle coupling ill-conditioned positive curvature and weak escape directions.",
+        summary="Shifted rotated 16x16 matrix strict saddle coupling ill-conditioned positive curvature and weak escape directions.",
         tags=frozenset({"non_convex", "deterministic", "matrix", "saddle"}),
         default_steps=768,
         cost_hint=0.7,
@@ -118,6 +121,8 @@ class Saddle(Task):
         qr, _ = torch.linalg.qr(torch.randn(16, 16, generator=gen, dtype=torch.float64))
         self.ql = ql.to(device=device, dtype=dtype)
         self.qr = qr.to(device=device, dtype=dtype)
+        w_star = nonzero_optimum((16, 16), gen)
+        self.w_star = w_star.to(device=device, dtype=dtype)
         self.c_u = (
             (10.0 ** torch.linspace(0.0, -(1.0 + 6.5 * difficulty), 8 * 16, dtype=torch.float64))
             .view(8, 16)
@@ -126,15 +131,17 @@ class Saddle(Task):
         u0 = torch.randn(8, 16, generator=gen, dtype=torch.float64)
         v_scale = 10.0 ** (-2.0 - 2.0 * difficulty)
         v0 = v_scale * torch.where(torch.randn(8, 16, generator=gen) >= 0, 1.0, -1.0).to(torch.float64)
-        w0 = ql @ torch.cat([u0, v0], dim=0) @ qr.T
+        w0 = w_star + ql @ torch.cat([u0, v0], dim=0) @ qr.T
         super().__init__(difficulty, device, dtype, seed, (w0,), target_metric=0.05)
 
     def loss_batch(self, stacked: tuple[Tensor, ...], batch: object, step: int, state: TaskState) -> Tensor:
-        z = torch.einsum("ij,bjk,kl->bil", self.ql.T, stacked[0], self.qr)
+        diff = stacked[0] - self.w_star.unsqueeze(0)
+        z = torch.einsum("ij,bjk,kl->bil", self.ql.T, diff, self.qr)
         u, v = z[:, :8, :], z[:, 8:, :]
         return (u.square() * self.c_u).mean(dim=(-1, -2)) + self.alpha * (v.square() - 1.0).square().mean(dim=(-1, -2))
 
     def metric_batch(self, stacked: tuple[Tensor, ...], step: int, state: TaskState) -> Tensor:
-        z = torch.einsum("ij,bjk,kl->bil", self.ql.T, stacked[0], self.qr)
+        diff = stacked[0] - self.w_star.unsqueeze(0)
+        z = torch.einsum("ij,bjk,kl->bil", self.ql.T, diff, self.qr)
         u, v = z[:, :8, :], z[:, 8:, :]
         return (u.square().mean(dim=(-1, -2)) + (v.abs() - 1.0).square().mean(dim=(-1, -2))).sqrt()

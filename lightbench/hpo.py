@@ -300,6 +300,18 @@ class TrialEvaluator:
         check_every: int,
         rungs: Sequence[int],
     ) -> list[TrialResult]:
+        # Scope eager execution to each trial rather than mutating global TORCHDYNAMO_DISABLE.
+        with torch.compiler.set_stance("force_eager"):
+            return self._execute_eager(configs, steps=steps, check_every=check_every, rungs=rungs)
+
+    def _execute_eager(
+        self,
+        configs: Sequence[dict[str, float]],
+        *,
+        steps: int,
+        check_every: int,
+        rungs: Sequence[int],
+    ) -> list[TrialResult]:
         n_cfg = len(configs)
         if n_cfg == 0 or (self.max_step_evals is not None and self.total_step_evals >= self.max_step_evals):
             return []
@@ -336,7 +348,9 @@ class TrialEvaluator:
         data_gen = make_cpu_generator(self.data_seed, salt=999)
         qgen = make_cpu_generator(self.data_seed + self._run_counter * 131, salt=443)
 
-        multi = self.opt_spec.supports_multi_group and not self.opt_spec.needs_closure and not self.opt_spec.is_slab
+        multi = (
+            self.opt_spec.supports_multi_group and not self.opt_spec.needs_closure and not self.opt_spec.is_heavyball
+        )
         opt_single: torch.optim.Optimizer | None = None
         opts_list: list[torch.optim.Optimizer | None] | None = None
 
