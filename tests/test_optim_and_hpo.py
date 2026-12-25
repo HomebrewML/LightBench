@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import math
 
 import pytest
@@ -236,7 +237,8 @@ def test_schedule_presets_and_execution() -> None:
         resolve_schedule("does_not_exist")
 
     tpl = get_template("ill_conditioned", 0.0, "cpu", torch.float32, seed=0)
-    for opt_name in ("AdamW", "hb:SOAP"):
+    opt_names = ("AdamW", "hb:SOAP") if importlib.util.find_spec("heavyball") is not None else ("AdamW",)
+    for opt_name in opt_names:
         opt = resolve_optimizer(opt_name)
         for sched_name in ("cosine", "wsd"):
             rec = evaluate_probe(
